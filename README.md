@@ -64,16 +64,28 @@ Configuration is read from environment variables (or `.env`); see
   number of workers.
   Measured on a dev machine (LavinMQ 2.10 with its default disk sync, 1 KiB
   events): about 200 events/s from one worker, 2.5k/s from 32 and 10k/s from
-  128 (about 60k/s from 32 before confirms). Raise it (up to 1024) when shards
-  log `Event queue is full; holding events until it drains`. Each worker
-  buffers up to 1024 events, so memory for queued events grows with `WORKERS`
-  (about a million payloads at 1024). It does not help one busy guild: a
-  guild's events always use the same worker, to stay in order, so a guild is
-  capped at one worker's rate (presence updates of a large guild, which the
-  `INTENTS` of `.env.example` include, can exceed it), and while its worker's
-  queue is full the whole shard pauses. Only faster confirms (the broker's
-  disk) lift that cap. The numbers depend on the disk: compare the production
-  peak of `gateway_events` with a measurement on the production broker.
+  128 (about 60k/s from 32 before confirms). Raise it (up to 1024) when
+  `gateway_queued_events` grows while `gateway_longest_queue` stays low: many
+  guilds then wait for a worker. It does not help one busy guild: a guild's
+  events are processed one at a time, to stay in order, so a guild is capped
+  at one worker's rate (presence updates of a large guild, which the
+  `INTENTS` of `.env.example` include, can exceed it). Only faster confirms
+  (the broker's disk) lift that cap. The numbers depend on the disk: compare
+  the production peak of `gateway_events` with a measurement on the
+  production broker.
+- Every guild (and DM channel) has an event queue of its own, and the workers
+  take one event of each in turn, so a guild that is slow or busy delays its
+  own events only. A guild with 1024 events waiting is logged
+  (`1024 events of guild N are waiting; they are published late`). The queues
+  have no length limit; what is limited is the payloads a shard has queued,
+  256 MiB (`runner::MAX_QUEUED_BYTES`). Past that the shard logs
+  `pausing the shard until the workers processed half of that`, closes its
+  connection and resumes once they did; Discord replays what it missed. So a
+  process may queue up to 256 MiB of payloads per shard, plus the parsed form
+  of those the cache needs: leave room for that in the container's memory
+  limit. `gateway_queued_events{shard}` and `gateway_queued_bytes{shard}` show
+  what is received and not published yet, `gateway_longest_queue` how many
+  events the guild that is furthest behind has waiting.
 - Events of one guild are cached and published in order; a consumer that reads
   the cache after receiving an event sees that event applied if its cache
   update succeeded (an update that failed or was skipped while Redis is down
@@ -144,9 +156,11 @@ Configuration is read from environment variables (or `.env`); see
   GUILD_CREATE, or in an outage) is not requested: its refresh is skipped
   and a request waiting for it is dropped, and the GUILD_CREATE that brings
   it back requests it. Requests go out only while the shard is connected,
-  holds no events back (a full worker queue) and has one of its 120 commands
-  per 60 s to spare, so that twilight sends a request at once and its 30 s
-  count from then. The queue survives reconnects (a request whose chunks stop
+  has at most 1 MiB of payloads queued (`runner::MEMBER_REQUEST_BACKLOG`, so
+  the chunks of one guild are processed before the next guild's are asked
+  for) and has one of its 120 commands per 60 s to spare, so that twilight
+  sends a request at once and its 30 s count from then. The request queue
+  survives reconnects (a request whose chunks stop
   with a resumed connection times out and is retried, and a new session's
   READY forgets the request in flight, which the session before it can no
   longer answer) and is dropped on shutdown.
