@@ -23,9 +23,9 @@
 //! resumes its session (no READY or `GUILD_CREATE` then); it hands every
 //! dispatch to the shard's [`MemberRequester`], which queues every available
 //! `GUILD_CREATE`'s guild; it sends the request that is due with the shard's
-//! command API (only while the shard is connected, is not
-//! paused and has a command permit to spare) and wakes up when the next one
-//! is (see [`super::members`]).
+//! command API (only while the shard is connected, has at most
+//! [`MEMBER_REQUEST_BACKLOG`] queued and has a command permit to spare) and
+//! wakes up when the next one is (see [`super::members`]).
 
 use super::{
     event_queue::{Backlog, EventQueues},
@@ -73,6 +73,12 @@ use twilight_model::{
 /// sends the `GUILD_CREATE`s of a new session can fail, which forces a new
 /// session and every `GUILD_CREATE` again.
 pub const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+
+/// A shard requests the members of its next guild only while it has at most
+/// this many bytes of payloads queued: 1 MiB. A chunk of 1000 members takes a
+/// few hundred KB, so the chunks of one guild have to be processed, not only
+/// received, before those of the next one are added.
+pub const MEMBER_REQUEST_BACKLOG: usize = 1024 * 1024;
 
 /// Close codes after which Discord does not allow reconnecting.
 /// <https://discord.com/developers/docs/topics/opcodes-and-status-codes#gateway-gateway-close-event-codes>
@@ -403,6 +409,7 @@ pub async fn run<C, Q>(
 
         // Send the member request that is due, and learn when one is next.
         let wake = runner.drive_members();
+        let request_waits = runner.request_waits_for_workers();
 
         tokio::select! {
             () = shutdown_requested(&mut shutdown) => {
@@ -414,6 +421,7 @@ pub async fn run<C, Q>(
                     return;
                 }
             }
+            () = queues.drained_to(id, MEMBER_REQUEST_BACKLOG), if request_waits => {}
             () = wake_at(wake) => {}
         }
     }
@@ -782,18 +790,21 @@ where
 
     /// Send the member request that is due, if any, and return when the
     /// member requests next need a look ([`MemberRequester::next_wake`]). A
-    /// request goes out only while the shard is connected, is not paused (its
-    /// chunks would only add to what is queued) and has a permit of its
-    /// command ratelimiter to spare: twilight then sends it at once, so its
-    /// timeout measures Discord's answer rather than the wait for a permit.
-    /// Without a permit the requests look again once the next is released.
+    /// request goes out only while the shard is connected, has at most
+    /// [`MEMBER_REQUEST_BACKLOG`] queued (its chunks would only add to that)
+    /// and has a permit of its command ratelimiter to spare: twilight then
+    /// sends it at once, so its timeout measures Discord's answer rather than
+    /// the wait for a permit. Without a permit the requests look again once
+    /// the next is released, and behind a longer backlog once the workers
+    /// caught up ([`Runner::request_waits_for_workers`]).
     fn drive_members(&mut self) -> Option<tokio::time::Instant> {
+        let caught_up = self.backlog().bytes <= MEMBER_REQUEST_BACKLOG;
         let requests = self.members.as_mut()?;
         let now = members::now_ms();
         let limiter = self.shard.ratelimiter();
         let permit = limiter.is_none_or(|limiter| limiter.available() > 0);
         let active = self.shard.state() == ShardState::Active;
-        let ready = active && permit && self.paused_at.is_none();
+        let ready = active && permit && caught_up;
         if let Some(request) = requests.poll(now, ready) {
             self.shard.command(&request.command());
         }
@@ -803,6 +814,15 @@ where
         let release = release.map(CommandRatelimiter::next_available);
         let wait = [due, release].into_iter().flatten().min()?;
         tokio::time::Instant::now().checked_add(wait)
+    }
+
+    /// Whether the next member request waits for the workers to process what
+    /// the shard has queued.
+    fn request_waits_for_workers(&self) -> bool {
+        self.members
+            .as_ref()
+            .is_some_and(MemberRequester::is_waiting)
+            && self.backlog().bytes > MEMBER_REQUEST_BACKLOG
     }
 
     /// What the shard has queued.
@@ -1357,6 +1377,25 @@ mod runner_tests {
             },
             "everything received is queued"
         );
+    }
+
+    /// A member request waits for the workers only when a guild's turn came
+    /// and the shard has much queued.
+    #[tokio::test]
+    async fn a_member_request_waits_for_a_long_backlog() {
+        let mut r = runner();
+        r.enqueue(Route::Guild(1), job(MEMBER_REQUEST_BACKLOG));
+        let mut requests = MemberRequester::new(0, Duration::ZERO, 0);
+        requests.seed([Id::new(1)], 0);
+        r.members = Some(requests);
+        assert!(!r.request_waits_for_workers(), "at the limit");
+
+        r.enqueue(Route::Guild(1), job(1));
+        assert!(r.request_waits_for_workers());
+        r.members = Some(MemberRequester::new(0, Duration::ZERO, 0));
+        assert!(!r.request_waits_for_workers(), "nothing to request");
+        r.members = None;
+        assert!(!r.request_waits_for_workers());
     }
 
     /// A close frame without a status code ends the connection like any

@@ -14,7 +14,8 @@
 //!   presences, a nonce of at most 32 bytes), whether it lists every member
 //!   or leaves some out, and so does a later join;
 //! - one request at a time: the next guild once the last chunk with the
-//!   nonce of the one in flight arrived, not another client's;
+//!   nonce of the one in flight arrived, not another client's, and once the
+//!   workers processed (nearly) everything the shard has queued;
 //! - a RATE_LIMITED for the request in flight is retried with a new nonce
 //!   after `retry_after` and the margin;
 //! - a shard that resumes its saved session (no READY or GUILD_CREATE)
@@ -45,7 +46,7 @@ use twilight_dispatch::{
     gateway::{
         members::RATE_LIMIT_MARGIN,
         registry::{Registry, ShardHandle},
-        runner::{self, RunnerContext},
+        runner::{self, RunnerContext, MEMBER_REQUEST_BACKLOG},
         worker::{self, Breaker, Publisher, WorkerContext},
     },
     metrics::MEMBER_REQUESTS,
@@ -98,13 +99,25 @@ impl ConnectionLike for NoRedis {
     }
 }
 
-/// The routing key and `d` of every published event, in order.
-#[derive(Default)]
-struct Published(Mutex<Vec<(String, Value)>>);
+/// The routing key and `d` of every published event, in order. While the gate
+/// is shut every publish waits.
+struct Published {
+    events: Mutex<Vec<(String, Value)>>,
+    gate: watch::Sender<bool>,
+}
+
+impl Default for Published {
+    fn default() -> Self {
+        Self {
+            events: Mutex::default(),
+            gate: watch::channel(true).0,
+        }
+    }
+}
 
 impl Published {
     fn get(&self) -> Vec<(String, Value)> {
-        self.0.lock().unwrap().clone()
+        self.events.lock().unwrap().clone()
     }
 
     /// The `d` of every published event of `kind`.
@@ -141,9 +154,10 @@ impl Publisher for Published {
         payload: Vec<u8>,
         _message_id: Option<String>,
     ) -> ApiResult<()> {
+        let _ = self.gate.subscribe().wait_for(|open| *open).await;
         let body: Value = serde_json::from_slice(&payload)?;
         let d = body["d"].clone();
-        let mut published = self.0.lock().unwrap();
+        let mut published = self.events.lock().unwrap();
         published.push((routing_key.to_owned(), d));
         Ok(())
     }
@@ -363,6 +377,40 @@ async fn every_guild_create_requests_its_guild() {
     assert_eq!(published, [rate_limited]);
     let counted = ["sent", "done", "rate_limited"].map(requests);
     assert_eq!(counted, [base[0] + 4, base[1] + 3, base[2] + 1]);
+    running.stop().await;
+}
+
+/// The next guild is requested once the chunks of the last one were
+/// processed, not once they arrived: until then they are still in memory, and
+/// the next guild's would only add to them. Nothing has to arrive for the
+/// shard to notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_request_waits_until_the_chunks_are_processed() {
+    let _serial = SERIAL.lock().await;
+    let fake = FakeDiscord::start().await;
+    let shard = 3;
+    let members = MemberConfig {
+        request: true,
+        refresh_hours: 0,
+    };
+    let running = start(&fake.gateway.url(), shard, members);
+    let mut conn = identified(&fake, shard, &[1000, 2000]).await;
+    for (seq, guild) in [(2, 1000), (3, 2000)] {
+        conn.dispatch("GUILD_CREATE", seq, &common::guild(guild, "g"))
+            .await;
+    }
+    let nonce = expect_request(&mut conn, 1000).await;
+    running.published.wait("GUILD_CREATE", 2).await;
+
+    running.published.gate.send_replace(false);
+    let mut last = chunk(1000, 0, 1, &nonce);
+    last["padding"] = json!("x".repeat(MEMBER_REQUEST_BACKLOG));
+    conn.dispatch(CHUNK, 4, &last).await;
+    assert_eq!(conn.try_next_frame(SILENCE).await, None, "still queued");
+
+    running.published.gate.send_replace(true);
+    expect_request(&mut conn, 2000).await;
+    assert_eq!(running.published.of(CHUNK).len(), 1);
     running.stop().await;
 }
 

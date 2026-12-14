@@ -495,10 +495,16 @@ impl MemberRequester {
         })
     }
 
+    /// Whether a guild's turn came and only the shard not being ready (see
+    /// [`MemberRequester::poll`]) keeps its request back.
+    pub fn is_waiting(&self) -> bool {
+        self.in_flight.is_none() && !self.queue.is_empty()
+    }
+
     /// When [`MemberRequester::poll`] next has something to do that no
     /// dispatch brings: the request in flight times out, a held back guild
     /// joins the queue, or a refresh is due. A queue waiting for the shard to
-    /// be ready needs no wake: the dispatch that makes it ready polls.
+    /// be ready needs no wake: the runner polls again when it is.
     pub fn next_wake(&self) -> Option<u64> {
         let held = self.deferred.keys().next().map(|&(due, _)| due);
         let refresh = self.refreshes.first().map(|&(due, _)| due);
