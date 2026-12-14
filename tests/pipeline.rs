@@ -170,9 +170,8 @@ async fn events_are_cached_before_they_are_published() {
     ));
     let (queues, workers) = worker::spawn(4, ctx);
 
-    // Same guild, so the same worker and strict order.
+    // Same guild, so strict order.
     let guild_id = 1000u64;
-    let target = twilight_dispatch::gateway::payload::Route::Guild(guild_id).worker(4);
     let joins_before = GUILD_EVENTS.with_label_values(&["Join"]).get();
     let jobs = vec![
         job(&handle, "GUILD_CREATE", 2, guild(guild_id, "g"), true),
@@ -209,9 +208,9 @@ async fn events_are_cached_before_they_are_published() {
     ];
     assert_eq!(handle.in_flight(), 6);
     for job in jobs {
-        queues[target].send(job).await.unwrap();
+        queues.push(Route::Guild(guild_id), job);
     }
-    drop(queues);
+    queues.close();
     for worker in workers {
         worker.await.unwrap();
     }
@@ -276,7 +275,6 @@ async fn each_event_is_in_the_cache_when_it_is_published() {
     let (queues, workers) = worker::spawn(4, Arc::new(ctx));
 
     let guild_id = 1000u64;
-    let target = Route::Guild(guild_id).worker(4);
     let jobs = vec![
         job(&handle, "GUILD_CREATE", 2, guild(guild_id, "g"), true),
         job(
@@ -303,9 +301,9 @@ async fn each_event_is_in_the_cache_when_it_is_published() {
         job(&handle, "GUILD_CREATE", 6, guild(guild_id, "g"), true),
     ];
     for job in jobs {
-        queues[target].send(job).await.unwrap();
+        queues.push(Route::Guild(guild_id), job);
     }
-    drop(queues);
+    queues.close();
     for worker in workers {
         worker.await.unwrap();
     }
@@ -414,13 +412,8 @@ async fn a_stalled_redis_is_probed_by_one_worker_at_a_time() {
     // One context, so one breaker, for every worker, as in production.
     let ctx = Arc::new(context(conn.clone(), registry, recorder.clone(), timeout));
     let (queues, workers) = worker::spawn(WORKERS, ctx.clone());
-    let guilds: Vec<u64> = (0..WORKERS)
-        .map(|w| {
-            (1000u64..)
-                .find(|&g| Route::Guild(g).worker(WORKERS) == w)
-                .unwrap()
-        })
-        .collect();
+    // As many guilds as workers, so every worker has one to process.
+    let guilds: Vec<u64> = (1000..).take(WORKERS).collect();
 
     let pause = Duration::from_millis(3000);
     let before = update_errors("timeout");
@@ -429,11 +422,11 @@ async fn a_stalled_redis_is_probed_by_one_worker_at_a_time() {
     let (mut seq, mut opened, mut first_wave) = (1, None, None);
     // A steady stream for every worker until the pause is over.
     while started.elapsed() < pause + Duration::from_millis(200) {
-        for (worker, guild) in guilds.iter().enumerate() {
+        for guild in &guilds {
             seq += 1;
             let d = message(seq, guild + 3, Some(*guild), "x");
             let job = job(&handle, "MESSAGE_CREATE", seq, d, true);
-            queues[worker].send(job).await.unwrap();
+            queues.push(Route::Guild(*guild), job);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
         match opened {
@@ -455,11 +448,11 @@ async fn a_stalled_redis_is_probed_by_one_worker_at_a_time() {
     seq += 1;
     let last = format!("message:{}:{seq}", guilds[0] + 3);
     let d = message(seq, guilds[0] + 3, Some(guilds[0]), "x");
-    queues[0]
-        .send(job(&handle, "MESSAGE_CREATE", seq, d, true))
-        .await
-        .unwrap();
-    drop(queues);
+    queues.push(
+        Route::Guild(guilds[0]),
+        job(&handle, "MESSAGE_CREATE", seq, d, true),
+    );
+    queues.close();
     for worker in workers {
         worker.await.unwrap();
     }

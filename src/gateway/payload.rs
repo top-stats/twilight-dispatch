@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
 /// The outer fields of a gateway payload.
 #[derive(Debug, Deserialize)]
@@ -44,8 +44,8 @@ impl<'a> Envelope<'a> {
 }
 
 /// What orders a payload relative to others: payloads with the same route are
-/// processed by the same worker, in gateway order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// processed one at a time, in gateway order (see [`super::event_queue`]).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Route {
     /// An event of the guild with this id.
     Guild(u64),
@@ -53,26 +53,16 @@ pub enum Route {
     /// channel id.
     Channel(u64),
     /// Neither a guild nor a channel (such as `USER_UPDATE`, or a `d` without
-    /// either id); always processed by worker 0.
+    /// either id). These share one queue.
     Unrouted,
 }
 
-impl Route {
-    /// The worker that processes this payload. Every payload of one guild (or
-    /// one DM channel) goes to the same worker, so they stay in order.
-    ///
-    /// `workers` is the number of workers (0 counts as 1); the result is below
-    /// `workers.max(1)`.
-    pub fn worker(self, workers: usize) -> usize {
-        let workers = workers.max(1) as u64;
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // The low bits of a snowflake are a per-process increment that is
-            // usually 0, so `id % workers` would load a few workers only.
-            Self::Guild(id) | Self::Channel(id) => {
-                // Below `workers`, which came from a usize, so it always fits.
-                usize::try_from(mix(id) % workers).unwrap_or(0)
-            }
-            Self::Unrouted => 0,
+            Self::Guild(id) => write!(f, "guild {id}"),
+            Self::Channel(id) => write!(f, "channel {id}"),
+            Self::Unrouted => f.write_str("no guild or channel"),
         }
     }
 }
@@ -310,59 +300,10 @@ mod tests {
     }
 
     #[test]
-    fn same_guild_always_same_worker() {
-        for workers in [1, 2, 7, 32] {
-            assert_eq!(
-                Route::Guild(123).worker(workers),
-                Route::Guild(123).worker(workers)
-            );
-            assert!(Route::Guild(u64::MAX).worker(workers) < workers);
-            assert_eq!(Route::Unrouted.worker(workers), 0);
-        }
-        assert_eq!(Route::Guild(5).worker(0), 0);
-    }
-
-    #[test]
-    fn snowflakes_spread_over_workers() {
-        // Real-looking guild ids: timestamps a few ms apart, worker/process 0,
-        // increment 0, like most guild ids.
-        let workers = 32;
-        let mut counts = vec![0usize; workers];
-        for i in 0..32_000u64 {
-            let id = (1_420_070_400_000u64 + i * 7_919) << 22;
-            counts[Route::Guild(id).worker(workers)] += 1;
-        }
-        let (min, max) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
-        assert!(*min > 800 && *max < 1200, "uneven: {counts:?}");
-    }
-
-    /// Guilds created around the same time have ids that differ only in the
-    /// last few timestamp bits, or only below the timestamp (the fields of
-    /// Discord's id generators). A mixer that lets those few bits reach the
-    /// worker index only weakly loads some workers twice as much as others.
-    #[test]
-    fn snowflakes_of_one_moment_spread_over_workers() {
-        let workers = 32;
-        // 2023-11-14T22:13:20Z, as milliseconds since Discord's epoch.
-        let at = (1_700_000_000_000u64 - 1_420_070_400_000) << 22;
-        let moments: [(&str, Vec<u64>); 2] = [
-            (
-                "consecutive milliseconds",
-                (0..32_000u64).map(|ms| at + (ms << 22)).collect(),
-            ),
-            (
-                "one millisecond",
-                (0..32_000u64).map(|low| at | low).collect(),
-            ),
-        ];
-        for (moment, ids) in moments {
-            let mut counts = vec![0usize; workers];
-            for id in ids {
-                counts[Route::Guild(id).worker(workers)] += 1;
-            }
-            let (min, max) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
-            assert!(*min > 800 && *max < 1200, "{moment}: uneven: {counts:?}");
-        }
+    fn routes_are_named_in_logs() {
+        assert_eq!(Route::Guild(7).to_string(), "guild 7");
+        assert_eq!(Route::Channel(3).to_string(), "channel 3");
+        assert_eq!(Route::Unrouted.to_string(), "no guild or channel");
     }
 
     #[test]

@@ -1,13 +1,19 @@
-//! Ordered workers: apply events to the cache, then publish them.
+//! Workers: apply events to the cache, then publish them.
 //!
-//! Every event of one guild is sent to the same worker (see
-//! [`super::payload::Route`]), so cache updates and publishes of a guild happen
+//! The workers take the events out of one queue per guild, and an event only
+//! once the one before it in its queue was processed (see
+//! [`super::event_queue`]). So cache updates and publishes of a guild happen
 //! in gateway order, and a consumer that reads the cache after receiving an
 //! event sees that event applied if its cache update succeeded (a skipped or
 //! failed update is not applied, and one that timed out may still be applied
 //! after the event was published). Different guilds are processed in parallel.
 
-use super::{payload, registry::Registry, seq::SeqToken};
+use super::{
+    event_queue::{EventQueues, Taken},
+    payload,
+    registry::Registry,
+    seq::SeqToken,
+};
 use crate::{
     cache::{self, Outcome, UpdateContext},
     config::StateConfig,
@@ -24,20 +30,13 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::task::JoinHandle;
 use tracing::warn;
 use twilight_model::{
     gateway::{event::Event, payload::incoming::GuildCreate},
     id::{marker::UserMarker, Id},
 };
 
-/// Per-worker queue length. A shard whose next event does not fit its
-/// worker's queue holds its later events in memory, in order, and keeps
-/// reading; only past `runner::MAX_HELD_BYTES` of them is it paused (closed
-/// resumably; see `runner`) until the queue drains. The worker queues
-/// together hold up to `WORKERS * QUEUE` events (each a raw payload plus its
-/// typed event).
-pub const QUEUE: usize = 1024;
 /// How long cache updates are skipped after one failed.
 pub const BREAKER_COOLDOWN: Duration = Duration::from_secs(1);
 
@@ -221,9 +220,9 @@ pub struct WorkerContext<C, P> {
     pub publish_errors: Throttle,
 }
 
-/// Start `count` workers (at least one: the runner indexes into the returned
-/// queues). Returns their queues and join handles; the workers stop once
-/// every sender is dropped and their queues are drained.
+/// Start `count` workers (at least one, or nothing would be published).
+/// Returns the queues they take events from and their join handles; the
+/// workers stop once the queues are closed and drained.
 ///
 /// # Panics
 ///
@@ -231,23 +230,25 @@ pub struct WorkerContext<C, P> {
 pub fn spawn<C, P>(
     count: usize,
     ctx: Arc<WorkerContext<C, P>>,
-) -> (Vec<mpsc::Sender<Job>>, Vec<JoinHandle<()>>)
+) -> (Arc<EventQueues>, Vec<JoinHandle<()>>)
 where
     C: ConnectionLike + Clone + Send + Sync + 'static,
     P: Publisher,
 {
-    std::iter::repeat_n(ctx, count.max(1))
+    let queues = Arc::new(EventQueues::default());
+    let workers = std::iter::repeat_n(ctx, count.max(1))
         .map(|ctx| {
-            let (tx, mut rx) = mpsc::channel::<Job>(QUEUE);
-            let handle = tokio::spawn(async move {
+            let queues = queues.clone();
+            tokio::spawn(async move {
                 let mut conn = ctx.redis.clone();
-                while let Some(job) = rx.recv().await {
+                while let Some(Taken { job, turn }) = queues.take().await {
                     process(&ctx, &mut conn, job).await;
+                    queues.finish(&turn);
                 }
-            });
-            (tx, handle)
+            })
         })
-        .unzip()
+        .collect();
+    (queues, workers)
 }
 
 /// Cache and publish one job: apply it to the cache (a job of a previous

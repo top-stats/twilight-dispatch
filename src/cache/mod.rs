@@ -7,8 +7,8 @@
 //! every removed channel and thread, and `GUILD_EMOJIS_UPDATE` reads the
 //! guild's whole key index), followed by one atomic write ([`batch::Batch`],
 //! or one script for an edit of a previous session, see [`update_stale`]).
-//! Events of one guild are applied in order by the same worker (see
-//! [`crate::gateway::worker`]), which makes the read-modify-write updates here
+//! Events of one guild are applied in order, one at a time (see
+//! [`crate::gateway::event_queue`]), which makes the read-modify-write updates here
 //! safe.
 //!
 //! READY is the exception: it commits the bot user and the guild stubs in one

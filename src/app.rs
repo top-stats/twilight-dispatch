@@ -8,6 +8,7 @@ use crate::{
     discord_log::DiscordLog,
     gateway::{
         self,
+        event_queue::EventQueues,
         queue::RedisQueue,
         registry::{Registry, ShardHandle},
         runner::{self, RunnerContext},
@@ -132,6 +133,7 @@ struct Started {
     registry: Arc<Registry>,
     shutdown_tx: watch::Sender<bool>,
     runners: JoinSet<()>,
+    queues: Arc<EventQueues>,
     workers: Vec<tokio::task::JoinHandle<()>>,
     consumer: JoinSet<()>,
     background: JoinSet<()>,
@@ -213,12 +215,12 @@ async fn start(config: Config, listener: TcpListener) -> ApiResult<Started> {
 
     let runner_ctx = Arc::new(RunnerContext {
         state: config.state.clone(),
-        workers: queues,
+        queues: queues.clone(),
         redis: redis.clone(),
         discord,
         bot_id: user.id,
         cache_timeout: config.cache_timeout,
-        max_held_bytes: runner::MAX_HELD_BYTES,
+        max_queued_bytes: runner::MAX_QUEUED_BYTES,
         members: config.members,
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -229,7 +231,6 @@ async fn start(config: Config, listener: TcpListener) -> ApiResult<Started> {
         let task = runner::run(shard, handle, runner_ctx.clone(), shutdown_rx.clone());
         runners.spawn(task.instrument(span));
     }
-    drop(runner_ctx);
 
     // Messages from gateway.send share the REST client, and so its rate
     // limits, with the Discord log.
@@ -247,6 +248,7 @@ async fn start(config: Config, listener: TcpListener) -> ApiResult<Started> {
         registry,
         shutdown_tx,
         runners,
+        queues,
         workers,
         consumer,
         background,
@@ -362,8 +364,9 @@ impl Started {
             self.runners.abort_all();
         }
 
-        // The runners held the worker queues; with them gone the workers
-        // drain and stop.
+        // With the runners gone nothing is queued any more: the workers
+        // drain the queues and stop.
+        self.queues.close();
         let drained = tokio::time::timeout(WORKER_SHUTDOWN, async {
             for worker in self.workers {
                 let _ = worker.await;

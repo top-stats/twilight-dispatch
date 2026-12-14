@@ -1,4 +1,4 @@
-//! Drives one shard: reads raw payloads, routes them to the ordered workers and
+//! Drives one shard: reads raw payloads, queues them for the workers and
 //! keeps the shard's snapshot in the registry up to date.
 //!
 //! twilight-gateway only heartbeats, identifies and reconnects while the shard
@@ -8,13 +8,12 @@
 //! - READY's cache update, which must land before the guilds that follow it
 //!   so they are not mistaken for new joins; it is bounded by the smaller of
 //!   `CACHE_TIMEOUT_MS` and [`READY_TIMEOUT`];
-//! - backpressure, as a last resort: when a worker queue is full the runner
-//!   holds the shard's later events in memory, in order, and keeps reading
-//!   (so twilight keeps heartbeating) while it queues them as room frees up.
-//!   Only once more than [`RunnerContext::max_held_bytes`] are held is the
-//!   shard closed resumably (so no heartbeat is owed), then the runner waits
-//!   for room for as long as that takes (this wait has no time bound) and
-//!   lets the shard reconnect; Discord replays what was not received.
+//! - backpressure, as a last resort: queueing an event never waits, but once
+//!   more than [`RunnerContext::max_queued_bytes`] of the shard's payloads
+//!   are queued the shard is closed resumably (so no heartbeat is owed), then
+//!   the runner waits until half of that is left, for as long as that takes
+//!   (this wait has no time bound), and lets the shard reconnect; Discord
+//!   replays what was not received.
 //!
 //! With member requests on (`REQUEST_MEMBERS`, by default with the
 //! `GUILD_MEMBERS` intent) the runner also requests the members of every one
@@ -24,11 +23,12 @@
 //! resumes its session (no READY or `GUILD_CREATE` then); it hands every
 //! dispatch to the shard's [`MemberRequester`], which queues every available
 //! `GUILD_CREATE`'s guild; it sends the request that is due with the shard's
-//! command API (only while the shard is connected, holds no events back and
-//! has a command permit to spare) and wakes up when the next one is (see
-//! [`super::members`]).
+//! command API (only while the shard is connected, is not
+//! paused and has a command permit to spare) and wakes up when the next one
+//! is (see [`super::members`]).
 
 use super::{
+    event_queue::{Backlog, EventQueues},
     members::{self, MemberRequester},
     payload::{self, Envelope, Route},
     registry::{status_label, ShardHandle},
@@ -48,14 +48,10 @@ use futures_util::StreamExt;
 use redis::aio::ConnectionLike;
 use serde::{de::DeserializeSeed, Deserialize};
 use std::{
-    collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{
-    mpsc::{self, error::TrySendError},
-    watch,
-};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 use twilight_gateway::{
     error::{ReceiveMessageError, ReceiveMessageErrorType},
@@ -70,12 +66,13 @@ use twilight_model::{
     id::{marker::UserMarker, Id},
 };
 
-/// How many bytes of payloads a shard holds in memory while a worker queue is
-/// full before it stops reading ([`RunnerContext::max_held_bytes`] in
-/// production): 128 MiB. Closing the connection to stop reading costs a
-/// RESUME, and resuming while Discord sends the `GUILD_CREATE`s of a new
-/// session can fail, which forces a new session and every `GUILD_CREATE` again.
-pub const MAX_HELD_BYTES: usize = 128 * 1024 * 1024;
+/// How many bytes of payloads a shard may have queued before it stops reading
+/// ([`RunnerContext::max_queued_bytes`] in production): 256 MiB, which is room
+/// for the members of a guild with several hundred thousand of them. Closing
+/// the connection to stop reading costs a RESUME, and resuming while Discord
+/// sends the `GUILD_CREATE`s of a new session can fail, which forces a new
+/// session and every `GUILD_CREATE` again.
+pub const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Close codes after which Discord does not allow reconnecting.
 /// <https://discord.com/developers/docs/topics/opcodes-and-status-codes#gateway-gateway-close-event-codes>
@@ -83,9 +80,9 @@ pub const FATAL_CLOSE_CODES: [u16; 6] = [4004, 4010, 4011, 4012, 4013, 4014];
 
 /// How long a resumable shutdown may take in all, from when the runner sees
 /// it (also in a backpressure pause or during READY's cache update): waiting
-/// for the gateway to answer the close, and for room in the worker queues for
-/// what arrived until then. `app` waits a little longer for the runners
-/// before aborting them.
+/// for the gateway to answer the close, and for the workers to process what
+/// arrived until then. `app` waits a little longer for the runners before
+/// aborting them.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Upper bound for READY's inline cache update, well below the ~41 s heartbeat.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -102,9 +99,9 @@ const MAX_LOGGED_PAYLOAD: usize = 512;
 pub struct RunnerContext<C> {
     /// Which events are cached (the `STATE_*` settings).
     pub state: StateConfig,
-    /// The worker queues (`WORKERS` of them); a payload goes to the one its
-    /// [`Route`] picks, so the events of one guild stay in order.
-    pub workers: Vec<mpsc::Sender<Job>>,
+    /// Where the workers take events from; a payload goes to the queue of its
+    /// [`Route`], so the events of one guild stay in order.
+    pub queues: Arc<EventQueues>,
     /// Redis, for READY's cache update, which the runner applies itself.
     pub redis: C,
     /// Where shard lifecycle messages are posted (`LOG_CHANNEL`).
@@ -114,10 +111,10 @@ pub struct RunnerContext<C> {
     /// The time limit of a cache update (`CACHE_TIMEOUT_MS`); READY's is
     /// also capped at [`READY_TIMEOUT`].
     pub cache_timeout: Duration,
-    /// How many bytes of payloads a shard may hold while a worker queue is
-    /// full before it stops reading ([`MAX_HELD_BYTES`] in production; 0
-    /// stops reading at the first held event).
-    pub max_held_bytes: usize,
+    /// How many bytes of payloads a shard may have queued before it stops
+    /// reading until half of them are left ([`MAX_QUEUED_BYTES`] in
+    /// production).
+    pub max_queued_bytes: usize,
     /// Whether the shards request the members of their guilds, and how
     /// often they refresh them (`REQUEST_MEMBERS`, `MEMBER_REFRESH_HOURS`).
     pub members: MemberConfig,
@@ -229,7 +226,7 @@ pub enum Prepared {
         kind: String,
         /// The sequence number (`s`).
         seq: Option<u64>,
-        /// What orders the payload: it picks the worker.
+        /// What orders the payload: it picks the queue.
         route: Route,
         /// The typed event, when [`wants_typed`] asks for it and it parsed.
         event: Option<Event>,
@@ -308,18 +305,10 @@ struct Runner<C, Q> {
     last_status: &'static str,
     /// The current gateway session, handed to every job.
     session: Option<Arc<str>>,
-    /// Jobs waiting for room in a full worker queue, in order.
-    held: VecDeque<(usize, Job)>,
-    /// The payload bytes of the `held` jobs.
-    held_bytes: usize,
-    /// Since when jobs are held because a worker queue was full. Past
-    /// [`RunnerContext::max_held_bytes`] the shard is closed resumably,
-    /// unless it was disconnected already.
+    /// Since when the shard is paused because more than
+    /// [`RunnerContext::max_queued_bytes`] were queued. It is closed
+    /// resumably then, unless it was disconnected already.
     paused_at: Option<Instant>,
-    /// Whether the start of the current hold was logged, so its end is too.
-    hold_logged: bool,
-    /// Throttles the warnings about full worker queues.
-    hold_warnings: Throttle,
     /// While shutting down: when [`Runner::close`] has to be done.
     close_deadline: Option<tokio::time::Instant>,
     /// The shutdown signal, for the one wait inside handling a message
@@ -368,11 +357,7 @@ pub async fn run<C, Q>(
         id,
         last_status: "Disconnected",
         session,
-        held: VecDeque::new(),
-        held_bytes: 0,
         paused_at: None,
-        hold_logged: false,
-        hold_warnings: Throttle::default(),
         close_deadline: None,
         shutdown: shutdown.clone(),
         reconnect_counted: false,
@@ -382,31 +367,35 @@ pub async fn run<C, Q>(
         members: requests,
     };
     runner.seed_members().await;
+    let queues = runner.ctx.queues.clone();
 
     loop {
         // After the backpressure close went out no heartbeat is owed, so it
         // is safe to wait for the workers before reading again.
-        if runner.held_over_limit() {
+        if runner.paused_at.is_some() {
+            let resume_at = runner.ctx.max_queued_bytes / 2;
             if runner.is_disconnected() {
                 // But not past a shutdown, which would then wait until `app`
-                // aborts the runner: `flush_held` keeps what it did not queue
-                // yet, and `close` gives that until its deadline.
+                // aborts the runner.
                 tokio::select! {
-                    () = runner.flush_held() => {}
+                    () = queues.drained_to(id, resume_at) => {}
                     () = shutdown_requested(&mut shutdown) => {
                         runner.close().await;
                         return;
                     }
                 }
+                runner.end_pause();
                 // From now on the runner waits for the old connection to
                 // finish closing; /healthcheck reports it if that never ends.
                 runner
                     .handle
                     .update(|s| s.close_wait_since = Some(Instant::now()));
-            } else if !runner.try_flush_held() {
+            } else if queues.backlog(id).bytes <= resume_at {
+                runner.end_pause();
+            } else {
                 // Still connected (e.g. the connection dropped without a
                 // close echo and twilight reconnected on its own) and the
-                // workers are still full: close again rather than block
+                // workers are still behind: close again rather than block
                 // while a heartbeat is owed.
                 runner.shard.close(CloseFrame::RESUME);
             }
@@ -415,23 +404,13 @@ pub async fn run<C, Q>(
         // Send the member request that is due, and learn when one is next.
         let wake = runner.drive_members();
 
-        // Below the limit the shard keeps reading while held jobs wait for
-        // room in the queue of the oldest one.
-        let waiting = if runner.held_over_limit() {
-            None
-        } else {
-            let oldest = runner.held.front();
-            oldest.map(|&(worker, _)| runner.ctx.workers[worker].clone())
-        };
         tokio::select! {
             () = shutdown_requested(&mut shutdown) => {
                 runner.close().await;
                 return;
             }
-            permit = room_in(waiting) => runner.queue_oldest_held(permit),
             item = runner.shard.next() => {
                 if !runner.on_item(item).await {
-                    runner.flush_held().await;
                     return;
                 }
             }
@@ -444,15 +423,6 @@ pub async fn run<C, Q>(
 async fn wake_at(at: Option<tokio::time::Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Resolves with room in `queue` (`None` once its worker is gone), and never
-/// without a queue to wait for.
-async fn room_in(queue: Option<mpsc::Sender<Job>>) -> Option<mpsc::OwnedPermit<Job>> {
-    match queue {
-        Some(queue) => queue.reserve_owned().await.ok(),
         None => std::future::pending().await,
     }
 }
@@ -642,8 +612,8 @@ where
         self.on_prepared(prepared, json).await;
     }
 
-    /// Act on a classified message: record connection changes, and hand a
-    /// dispatch (`json`, the raw payload) to its worker.
+    /// Act on a classified message: record connection changes, and queue a
+    /// dispatch (`json`, the raw payload) for the workers.
     async fn on_prepared(&mut self, prepared: Prepared, json: String) {
         match prepared {
             // twilight yields a dispatch whose `op`, `s` and `t` its text scan
@@ -741,7 +711,6 @@ where
                 } else {
                     seq.and_then(|seq| self.handle.dispatch(seq))
                 };
-                let worker = route.worker(self.ctx.workers.len());
                 let job = Job {
                     shard: self.id,
                     seq,
@@ -750,7 +719,7 @@ where
                     json,
                     event,
                 };
-                self.enqueue(worker, job);
+                self.enqueue(route, job);
             }
         }
     }
@@ -813,8 +782,8 @@ where
 
     /// Send the member request that is due, if any, and return when the
     /// member requests next need a look ([`MemberRequester::next_wake`]). A
-    /// request goes out only while the shard is connected, holds no events
-    /// back (its chunks would only add to them) and has a permit of its
+    /// request goes out only while the shard is connected, is not paused (its
+    /// chunks would only add to what is queued) and has a permit of its
     /// command ratelimiter to spare: twilight then sends it at once, so its
     /// timeout measures Discord's answer rather than the wait for a permit.
     /// Without a permit the requests look again once the next is released.
@@ -824,7 +793,7 @@ where
         let limiter = self.shard.ratelimiter();
         let permit = limiter.is_none_or(|limiter| limiter.available() > 0);
         let active = self.shard.state() == ShardState::Active;
-        let ready = active && permit && self.held.is_empty();
+        let ready = active && permit && self.paused_at.is_none();
         if let Some(request) = requests.poll(now, ready) {
             self.shard.command(&request.command());
         }
@@ -834,6 +803,11 @@ where
         let release = release.map(CommandRatelimiter::next_available);
         let wait = [due, release].into_iter().flatten().min()?;
         tokio::time::Instant::now().checked_add(wait)
+    }
+
+    /// What the shard has queued.
+    fn backlog(&self) -> Backlog {
+        self.ctx.queues.backlog(self.id)
     }
 
     /// Count the reconnect Discord asked for when it asks. twilight answers
@@ -919,78 +893,33 @@ where
         }
     }
 
-    /// Hand a job to its worker without waiting. When the queue is full the
-    /// job (and everything after it) is held, in order, and queued as room
-    /// frees up. Past [`RunnerContext::max_held_bytes`] the shard is closed
-    /// resumably, so it stops receiving until the workers caught up.
-    fn enqueue(&mut self, worker: usize, job: Job) {
-        if !self.held.is_empty() {
-            self.hold(worker, job);
+    /// Queue a job for the workers. Once the shard has more than
+    /// [`RunnerContext::max_queued_bytes`] queued it is closed resumably, so
+    /// it stops receiving until the workers caught up.
+    fn enqueue(&mut self, route: Route, job: Job) {
+        let backlog = self.ctx.queues.push(route, job);
+        if self.paused_at.is_some() || backlog.bytes <= self.ctx.max_queued_bytes {
             return;
         }
-        match self.ctx.workers[worker].try_send(job) {
-            Ok(()) => {}
-            Err(TrySendError::Full(job)) => {
-                self.paused_at = Some(Instant::now());
-                if let Some(suppressed) = self.hold_warnings.check() {
-                    self.hold_logged = true;
-                    warn!(
-                        "[Shard {}] Event queue is full; holding events until it drains ({} similar suppressed)",
-                        self.id, suppressed
-                    );
-                }
-                self.hold(worker, job);
-            }
-            Err(TrySendError::Closed(_)) => {
-                warn!(
-                    "[Shard {}] Worker {} is gone, dropping event",
-                    self.id, worker
-                );
-            }
-        }
-    }
 
-    /// Hold a job behind the ones already held. Once more than
-    /// [`RunnerContext::max_held_bytes`] are held the shard is closed
-    /// resumably.
-    fn hold(&mut self, worker: usize, job: Job) {
-        let was_over = self.held_over_limit();
-        self.held_bytes = self.held_bytes.saturating_add(job.json.len());
-        self.held.push_back((worker, job));
+        self.paused_at = Some(Instant::now());
+        let longest = self
+            .ctx
+            .queues
+            .longest()
+            .map_or_else(String::new, |(route, waiting)| {
+                format!("; the longest queue is that of {route} with {waiting} events")
+            });
+        warn!(
+            "[Shard {}] {} events ({} bytes) are queued; pausing the shard until the workers processed half of that{}",
+            self.id, backlog.events, backlog.bytes, longest
+        );
+
         // A disconnected shard owes no heartbeat; a close queued now would
         // only kill its next connection.
-        if !was_over && self.held_over_limit() && !self.is_disconnected() {
-            warn!(
-                "[Shard {}] {} bytes of events held; pausing the shard until the queue drains",
-                self.id, self.held_bytes
-            );
+        if !self.is_disconnected() {
             self.shard.close(CloseFrame::RESUME);
         }
-    }
-
-    /// Whether more is held than [`RunnerContext::max_held_bytes`] allows, so
-    /// the shard has to stop reading.
-    fn held_over_limit(&self) -> bool {
-        !self.held.is_empty() && self.held_bytes >= self.ctx.max_held_bytes
-    }
-
-    /// Queue the oldest held job with `permit`, room in its worker's queue
-    /// (`None`: the worker is gone and the job is dropped), then as many of
-    /// the others as fit.
-    fn queue_oldest_held(&mut self, permit: Option<mpsc::OwnedPermit<Job>>) {
-        if let Some((worker, job)) = self.held.pop_front() {
-            self.held_bytes = self.held_bytes.saturating_sub(job.json.len());
-            if let Some(permit) = permit {
-                // It hands back a clone of the worker's sender.
-                let _ = permit.send(job);
-            } else {
-                warn!(
-                    "[Shard {}] Worker {} is gone, dropping event",
-                    self.id, worker
-                );
-            }
-        }
-        self.try_flush_held();
     }
 
     /// Whether the shard has no connection, so no heartbeat is owed.
@@ -1001,62 +930,15 @@ where
         )
     }
 
-    /// Queue held jobs without waiting, in order, stopping at the first full
-    /// queue. Returns true once nothing is held any more (the pause is over).
-    fn try_flush_held(&mut self) -> bool {
-        while let Some((worker, job)) = self.held.pop_front() {
-            let bytes = job.json.len();
-            match self.ctx.workers[worker].try_send(job) {
-                // A gone worker's job is dropped: no queue would ever take it.
-                Ok(()) | Err(TrySendError::Closed(_)) => {
-                    self.held_bytes = self.held_bytes.saturating_sub(bytes);
-                }
-                Err(TrySendError::Full(job)) => {
-                    self.held.push_front((worker, job));
-                    return false;
-                }
-            }
-        }
-        self.end_pause();
-        true
-    }
-
-    /// Wait until every held job is queued. Only called once no heartbeat is
-    /// owed (the shard is disconnected) or when the shard is done.
-    async fn flush_held(&mut self) {
-        while let Some(&(worker, _)) = self.held.front() {
-            // A job leaves `held` only with its queue slot, so a wait that is
-            // cut short (shutdown, deadline) keeps every job not queued yet,
-            // in order, and queues none twice.
-            let permit = self.ctx.workers[worker].reserve().await;
-            let Some((_, job)) = self.held.pop_front() else {
-                break;
-            };
-            self.held_bytes = self.held_bytes.saturating_sub(job.json.len());
-            if let Ok(permit) = permit {
-                permit.send(job);
-            } else {
-                warn!(
-                    "[Shard {}] Worker {} is gone, dropping event",
-                    self.id, worker
-                );
-            }
-        }
-        self.end_pause();
-    }
-
-    /// End the hold, if there is one, and log how long it took when its start
-    /// was logged.
+    /// End the pause, if there is one, and log how long it took.
     fn end_pause(&mut self) {
-        self.held_bytes = 0;
         if let Some(since) = self.paused_at.take() {
-            if std::mem::take(&mut self.hold_logged) {
-                info!(
-                    "[Shard {}] Event queue drained after {:?}; resuming",
-                    self.id,
-                    since.elapsed()
-                );
-            }
+            info!(
+                "[Shard {}] The workers caught up after {:?}, {} events are still queued; resuming",
+                self.id,
+                since.elapsed(),
+                self.backlog().events
+            );
         }
     }
 
@@ -1116,15 +998,15 @@ where
                 self.on_prepared(prepared, json).await;
             }
         }
-        // Everything received has to reach the workers before the session is
-        // saved; the shard no longer needs polling.
-        if tokio::time::timeout_at(deadline, self.flush_held())
-            .await
-            .is_err()
-        {
+        // What is processed before the session is saved is not replayed on
+        // resume; the shard no longer needs polling. `app` gives the workers
+        // a little longer.
+        let drained = self.ctx.queues.drained_to(self.id, 0);
+        if tokio::time::timeout_at(deadline, drained).await.is_err() {
             warn!(
-                "[Shard {}] Could not queue every event before shutting down",
-                self.id
+                "[Shard {}] {} events are still queued after closing",
+                self.id,
+                self.backlog().events
             );
         }
         // Mirror the final session: Discord may have invalidated it while
@@ -1409,22 +1291,22 @@ mod runner_tests {
         }
     }
 
-    /// A job with sequence `seq`.
-    fn job(seq: u64) -> Job {
+    /// A job whose payload has `bytes` bytes.
+    fn job(bytes: usize) -> Job {
         Job {
             shard: 0,
-            seq: Some(seq),
+            seq: None,
             token: None,
             session: None,
-            json: String::new(),
+            json: "x".repeat(bytes),
             event: None,
         }
     }
 
-    /// A runner with these worker queues whose shard never connected: it owes
-    /// no heartbeat, so a full queue holds jobs without queueing a close.
+    /// A runner without workers whose shard never connected: it owes no
+    /// heartbeat, so a pause queues no close. It may have 100 bytes queued.
     /// `Shard::new` spawns its identify queue, so the tests run in a runtime.
-    fn runner(workers: Vec<mpsc::Sender<Job>>) -> Runner<NoRedis, InMemoryQueue> {
+    fn runner() -> Runner<NoRedis, InMemoryQueue> {
         // twilight's TLS connector needs a crypto provider; main() installs it.
         let _ = rustls::crypto::ring::default_provider().install_default();
         Runner {
@@ -1432,22 +1314,18 @@ mod runner_tests {
             handle: Arc::new(ShardHandle::new(0, None, None)),
             ctx: Arc::new(RunnerContext {
                 state: StateConfig::default(),
-                workers,
+                queues: Arc::default(),
                 redis: NoRedis::default(),
                 discord: DiscordLog::disabled(),
                 bot_id: Id::new(1),
                 cache_timeout: Duration::from_secs(1),
-                max_held_bytes: 0,
+                max_queued_bytes: 100,
                 members: MemberConfig::default(),
             }),
             id: 0,
             last_status: "Disconnected",
             session: None,
-            held: VecDeque::new(),
-            held_bytes: 0,
             paused_at: None,
-            hold_logged: false,
-            hold_warnings: Throttle::default(),
             close_deadline: None,
             shutdown: watch::channel(false).1,
             reconnect_counted: false,
@@ -1458,87 +1336,27 @@ mod runner_tests {
         }
     }
 
-    /// The worker and the sequence of every held job, in order.
-    fn held(r: &Runner<NoRedis, InMemoryQueue>) -> Vec<(usize, Option<u64>)> {
-        r.held
-            .iter()
-            .map(|(worker, job)| (*worker, job.seq))
-            .collect()
-    }
-
-    /// Once one worker's queue is full, a job for another worker that has
-    /// room is held behind it instead of overtaking it, and the held jobs are
-    /// queued in order once there is room, which ends the pause.
+    /// A shard is paused once it has more queued than it may, whatever the
+    /// routes of the events, and stays paused while more arrive.
     #[tokio::test]
-    async fn held_jobs_keep_their_order_across_workers() {
-        let (tx0, mut rx0) = mpsc::channel(1);
-        let (tx1, mut rx1) = mpsc::channel(1);
-        assert!(tx0.try_send(job(1)).is_ok());
-        let mut r = runner(vec![tx0, tx1]);
+    async fn a_shard_pauses_past_its_limit() {
+        let mut r = runner();
+        r.enqueue(Route::Guild(1), job(60));
+        r.enqueue(Route::Guild(2), job(40));
+        assert!(r.paused_at.is_none(), "at the limit");
 
-        r.enqueue(0, job(2));
-        r.enqueue(1, job(3));
-        assert!(rx1.try_recv().is_err(), "overtook the held job");
-        assert!(r.paused_at.is_some());
-        assert!(!r.try_flush_held(), "worker 0 is still full");
-        assert_eq!(held(&r), [(0, Some(2)), (1, Some(3))]);
-        assert!(r.paused_at.is_some());
-
-        assert_eq!(rx0.try_recv().unwrap().seq, Some(1));
-        assert!(r.try_flush_held());
-        assert!(r.held.is_empty());
-        assert!(r.paused_at.is_none());
-        assert_eq!(rx0.try_recv().unwrap().seq, Some(2));
-        assert_eq!(rx1.try_recv().unwrap().seq, Some(3));
-    }
-
-    /// A job for a worker that is gone is dropped: holding it would pause the
-    /// shard for good, as no queue would ever take it.
-    #[tokio::test]
-    async fn a_gone_worker_drops_its_job_without_pausing() {
-        let (tx, rx) = mpsc::channel(1);
-        drop(rx);
-        let mut r = runner(vec![tx]);
-        r.enqueue(0, job(1));
-        assert!(r.held.is_empty());
-        assert!(r.paused_at.is_none());
-    }
-
-    /// A held job whose worker went away meanwhile is dropped by
-    /// `try_flush_held`, which goes on with the jobs behind it.
-    #[tokio::test]
-    async fn try_flush_held_drops_the_jobs_of_a_gone_worker() {
-        let (tx0, rx0) = mpsc::channel(1);
-        let (tx1, mut rx1) = mpsc::channel(1);
-        assert!(tx0.try_send(job(1)).is_ok());
-        let mut r = runner(vec![tx0, tx1]);
-        r.enqueue(0, job(2));
-        r.enqueue(1, job(3));
-        drop(rx0);
-
-        assert!(r.try_flush_held());
-        assert!(r.held.is_empty());
-        assert!(r.paused_at.is_none());
-        assert_eq!(rx1.try_recv().unwrap().seq, Some(3));
-    }
-
-    /// As above for `flush_held`: it does not wait for room in the queue of
-    /// a worker that is gone.
-    #[tokio::test]
-    async fn flush_held_drops_the_jobs_of_a_gone_worker() {
-        let (tx0, rx0) = mpsc::channel(1);
-        let (tx1, mut rx1) = mpsc::channel(1);
-        assert!(tx0.try_send(job(1)).is_ok());
-        let mut r = runner(vec![tx0, tx1]);
-        r.enqueue(0, job(2));
-        r.enqueue(1, job(3));
-        drop(rx0);
-
-        let flushed = tokio::time::timeout(Duration::from_secs(5), r.flush_held()).await;
-        assert!(flushed.is_ok(), "waited for a worker that is gone");
-        assert!(r.held.is_empty());
-        assert!(r.paused_at.is_none());
-        assert_eq!(rx1.try_recv().unwrap().seq, Some(3));
+        r.enqueue(Route::Unrouted, job(1));
+        let paused_at = r.paused_at.expect("over the limit");
+        r.enqueue(Route::Guild(1), job(60));
+        assert_eq!(r.paused_at, Some(paused_at));
+        assert_eq!(
+            r.backlog(),
+            Backlog {
+                events: 4,
+                bytes: 161
+            },
+            "everything received is queued"
+        );
     }
 
     /// A close frame without a status code ends the connection like any
@@ -1546,7 +1364,7 @@ mod runner_tests {
     /// of the connection is recorded.
     #[tokio::test]
     async fn a_close_without_a_code_ends_the_connection() {
-        let mut r = runner(Vec::new());
+        let mut r = runner();
         r.handle.update(|s| s.close_code = Some(4000));
         r.connection_open = true;
 
@@ -1560,7 +1378,7 @@ mod runner_tests {
     /// resume point back; the session id and resume URL stay as they were.
     #[tokio::test]
     async fn a_ready_without_its_session_fields_still_starts_a_session() {
-        let mut r = runner(Vec::new());
+        let mut r = runner();
         r.handle.update(|s| {
             s.session_id = Some("OLD".to_owned());
             s.resume_url = Some("wss://old".to_owned());
@@ -1583,18 +1401,18 @@ mod runner_tests {
     /// A runner like `runner`'s that requests members and reads the guilds
     /// they start from in the cache of `redis`, each read within 10 ms.
     fn seeding(redis: NoRedis) -> Runner<NoRedis, InMemoryQueue> {
-        let mut r = runner(Vec::new());
+        let mut r = runner();
         r.ctx = Arc::new(RunnerContext {
             state: StateConfig {
                 enabled: true,
                 ..StateConfig::default()
             },
-            workers: Vec::new(),
+            queues: Arc::default(),
             redis,
             discord: DiscordLog::disabled(),
             bot_id: Id::new(1),
             cache_timeout: Duration::from_millis(10),
-            max_held_bytes: 0,
+            max_queued_bytes: 100,
             members: MemberConfig::default(),
         });
         r.members = Some(MemberRequester::new(0, Duration::ZERO, 0));

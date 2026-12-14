@@ -151,7 +151,7 @@ impl ShardHandle {
         lock(&self.seq).new_session(ready_seq);
     }
 
-    /// Record that the payload with sequence `seq` was handed to a worker.
+    /// Record that the payload with sequence `seq` was queued for the workers.
     /// Hand the token back to [`Self::complete`] or [`Self::fail`]. Always
     /// returns `Some`.
     pub fn dispatch(&self, seq: u64) -> Option<SeqToken> {

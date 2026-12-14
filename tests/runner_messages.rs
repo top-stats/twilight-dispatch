@@ -168,15 +168,15 @@ fn start(
         cache_errors: Throttle::default(),
         publish_errors: Throttle::default(),
     });
-    let (workers, _) = worker::spawn(1, worker_ctx);
+    let (queues, _) = worker::spawn(1, worker_ctx);
     let runner_ctx = Arc::new(RunnerContext {
         state,
-        workers,
+        queues,
         redis,
         discord: DiscordLog::disabled(),
         bot_id: common::bot_id(),
         cache_timeout,
-        max_held_bytes: runner::MAX_HELD_BYTES,
+        max_queued_bytes: runner::MAX_QUEUED_BYTES,
         members: MemberConfig::default(),
     });
     let (shutdown, shutdown_rx) = watch::channel(false);

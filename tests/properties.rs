@@ -1445,7 +1445,6 @@ proptest! {
         id in hint(),
         channel_id in hint(),
         rest in json_object(),
-        workers in 0usize..=2048,
     ) {
         let mut d: Map<String, Value> = rest
             .into_iter()
@@ -1483,24 +1482,6 @@ proptest! {
         } else {
             prop_assert_eq!(route, lenient);
         }
-
-        let worker = route.worker(workers);
-        prop_assert!(worker < workers.max(1));
-        prop_assert_eq!(worker, route.worker(workers), "stable");
-        if route == Route::Unrouted {
-            prop_assert_eq!(worker, 0);
-        }
-    }
-
-    #[test]
-    fn workers_are_in_range_and_stable(id in any::<u64>(), workers in 0usize..=4096) {
-        for route in [Route::Guild(id), Route::Channel(id)] {
-            let worker = route.worker(workers);
-            prop_assert!(worker < workers.max(1));
-            prop_assert_eq!(worker, route.worker(workers));
-            prop_assert_eq!(route.worker(1), 0);
-        }
-        prop_assert_eq!(Route::Unrouted.worker(workers), 0);
     }
 
     #[test]
