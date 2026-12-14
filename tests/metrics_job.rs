@@ -19,7 +19,12 @@ use std::{
 };
 use twilight_dispatch::{
     amqp::Amqp,
-    gateway::registry::{Registry, ShardHandle, STATUS_LABELS},
+    gateway::{
+        event_queue::EventQueues,
+        payload::Route,
+        registry::{Registry, ShardHandle, STATUS_LABELS},
+        worker::Job,
+    },
     metrics,
 };
 
@@ -59,6 +64,18 @@ fn has(line: &str) -> bool {
     exposition().lines().any(|l| l == line)
 }
 
+/// An event of shard 0 with a payload of 10 bytes.
+fn queued(seq: u64) -> Job {
+    Job {
+        shard: 0,
+        seq: Some(seq),
+        token: None,
+        session: None,
+        json: "x".repeat(10),
+        event: None,
+    }
+}
+
 fn status_line(label: &str, count: i64) -> String {
     format!("gateway_statuses{{type=\"{label}\"}} {count}")
 }
@@ -93,10 +110,17 @@ async fn every_status_is_listed_and_one_no_shard_has_goes_back_to_0() {
         s.last_message = Some(Instant::now());
     });
     let amqp = Amqp::connect(url, false).await.unwrap();
+    // No workers: what is queued stays queued.
+    let queues = Arc::new(EventQueues::default());
+    for seq in 1..=3 {
+        queues.push(Route::Guild(1), queued(seq));
+    }
+    queues.push(Route::Guild(2), queued(4));
     let job = tokio::spawn(metrics::run_jobs(
         Zeros,
         Arc::new(Registry::new([handle.clone()])),
         amqp.clone(),
+        queues,
         Duration::from_secs(180),
     ));
 
@@ -111,6 +135,13 @@ async fn every_status_is_listed_and_one_no_shard_has_goes_back_to_0() {
         }
     }
     assert!(has("gateway_shards 1"), "{}", exposition());
+    for line in [
+        "gateway_queued_events{shard=\"0\"} 4",
+        "gateway_queued_bytes{shard=\"0\"} 40",
+        "gateway_longest_queue 3",
+    ] {
+        assert!(has(line), "{line}\n{}", exposition());
+    }
     assert_eq!(
         metrics::GATEWAY_LATENCIES.with_label_values(&["0"]).get(),
         i64::MAX,

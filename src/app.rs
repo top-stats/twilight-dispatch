@@ -188,12 +188,6 @@ async fn start(config: Config, listener: TcpListener) -> ApiResult<Started> {
 
     let mut background = JoinSet::new();
     background.spawn(metrics::run_server(listener));
-    background.spawn(metrics::run_jobs(
-        redis.clone(),
-        registry.clone(),
-        amqp.clone(),
-        config.shard_silence,
-    ));
     background.spawn(sessions::run_job(redis.clone(), registry.clone()));
     background.spawn(expiry_job(redis.clone()));
     spawn_topgg(&mut background, &config, &redis, range);
@@ -212,6 +206,13 @@ async fn start(config: Config, listener: TcpListener) -> ApiResult<Started> {
         publish_errors: Throttle::default(),
     });
     let (queues, workers) = worker::spawn(config.workers, worker_ctx);
+    background.spawn(metrics::run_jobs(
+        redis.clone(),
+        registry.clone(),
+        amqp.clone(),
+        queues.clone(),
+        config.shard_silence,
+    ));
 
     let runner_ctx = Arc::new(RunnerContext {
         state: config.state.clone(),
