@@ -2,19 +2,25 @@
 //!
 //! The shard runners push every event to the queue of its [`Route`] (a guild,
 //! or a DM channel), and the workers (see [`super::worker`]) take them out.
-//! One worker at a time has an event of a route, so the events of a guild are
-//! processed in gateway order, and routes take turns, one event each, so a
-//! guild that is slow or busy delays its own events only.
+//! One worker at a time has events of a route, so the events of a guild are
+//! processed in gateway order, and routes take turns, so a guild that is slow
+//! or busy delays its own events only.
+//!
+//! A worker takes the events of a route in runs of up to [`MAX_RUN`]: the next
+//! one, and those behind it whose cache updates cannot affect each other's, as
+//! each touches nothing or a key of its own ([`cache::only_key`]). It applies
+//! a run's cache updates at the same time, so a busy guild does not wait for
+//! one Redis round trip after the other.
 //!
 //! No queue has a length limit. What is bounded is the payload bytes each
 //! shard has queued ([`EventQueues::backlog`]): past its limit the runner
 //! stops reading until the workers caught up (see [`super::runner`]).
 
 use super::{payload::Route, worker::Job};
-use crate::util::Throttle;
+use crate::{cache, util::Throttle};
 
 use std::{
-    collections::{hash_map::Entry, HashMap, VecDeque},
+    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 use tokio::sync::{Notify, Semaphore};
@@ -23,6 +29,10 @@ use tracing::warn;
 /// A route with this many events waiting is logged: its events are published
 /// late, while those of other routes are not.
 pub const LONG_QUEUE: usize = 1024;
+
+/// The most events of a route a worker takes at once. With Redis a few
+/// hundred microseconds away, a busy guild's rate grows little past it.
+pub const MAX_RUN: usize = 32;
 
 /// What a shard has queued: its events that are not published yet, including
 /// those a worker is processing.
@@ -34,18 +44,71 @@ pub struct Backlog {
     pub bytes: usize,
 }
 
-/// An event a worker took out of its queue. The route gives out its next one
-/// only after [`EventQueues::finish`] got `turn` back.
+/// The events a worker took out of a queue at once, in order. The route gives
+/// out its next ones only after [`EventQueues::finish`] got `turn` back.
 pub(super) struct Taken {
-    pub job: Job,
+    pub jobs: Vec<Job>,
     pub turn: Turn,
 }
 
-/// What [`EventQueues::finish`] needs to know of a processed event.
+/// What [`EventQueues::finish`] needs to know of processed events.
 pub(super) struct Turn {
     route: Route,
-    shard: u32,
-    bytes: usize,
+    /// The shard and payload bytes of each event. Events without a guild of
+    /// several shards share a route.
+    sizes: Vec<(u32, usize)>,
+}
+
+/// What of the cache the update of a job reads and writes.
+enum Touches {
+    /// Nothing: the job has no typed event, so it is only published.
+    Nothing,
+    /// This key only (see [`cache::only_key`]).
+    Key(String),
+    /// More keys, or keys that depend on what is cached.
+    More,
+}
+
+fn touches(job: &Job) -> Touches {
+    let Some(event) = &job.event else {
+        return Touches::Nothing;
+    };
+    match cache::only_key(event) {
+        Some(key) => Touches::Key(key),
+        None => Touches::More,
+    }
+}
+
+/// Take the next run of events out of a route's queue: the first one, and up
+/// to [`MAX_RUN`] in all of those right behind it that touch nothing or a key
+/// no other event of the run touches. Their cache updates can then run at the
+/// same time and still read and write what they would one after the other. An
+/// event that may touch more keys is taken alone, and ends a run before it.
+/// `None` when the queue is empty.
+fn take_run(queue: &mut VecDeque<Job>) -> Option<Vec<Job>> {
+    let first = queue.pop_front()?;
+    let mut keys = HashSet::new();
+    match touches(&first) {
+        Touches::More => return Some(vec![first]),
+        Touches::Key(key) => {
+            keys.insert(key);
+        }
+        Touches::Nothing => {}
+    }
+
+    let mut run = vec![first];
+    while run.len() < MAX_RUN {
+        let joins = match queue.front().map(touches) {
+            Some(Touches::Nothing) => true,
+            Some(Touches::Key(key)) => keys.insert(key),
+            Some(Touches::More) | None => false,
+        };
+        if !joins {
+            break;
+        }
+        run.extend(queue.pop_front());
+    }
+    Some(run)
 }
 
 #[derive(Default)]
@@ -119,30 +182,32 @@ impl EventQueues {
         backlog
     }
 
-    /// The next event of the route whose turn it is, once there is one.
-    /// `None` once the queues are closed and every event was processed.
+    /// The next run of events (see [`take_run`]) of the route whose turn it
+    /// is, once there is one. `None` once the queues are closed and every
+    /// event was processed.
     pub(super) async fn take(&self) -> Option<Taken> {
         self.ready.acquire().await.ok()?.forget();
 
         let mut state = self.state();
         let route = state.ready.pop_front()?;
-        let job = state.routes.get_mut(&route)?.pop_front()?;
-        let turn = Turn {
-            route,
-            shard: job.shard,
-            bytes: job.json.len(),
-        };
-        Some(Taken { job, turn })
+        let jobs = take_run(state.routes.get_mut(&route)?)?;
+        let sizes = jobs.iter().map(|job| (job.shard, job.json.len())).collect();
+        Some(Taken {
+            jobs,
+            turn: Turn { route, sizes },
+        })
     }
 
-    /// The event of `turn` was processed: its route's next event may be
+    /// The events of `turn` were processed: its route's next run may be
     /// taken, after one of every other route that is waiting.
     pub(super) fn finish(&self, turn: &Turn) {
         let mut state = self.state();
 
-        if let Some(backlog) = state.backlogs.get_mut(&turn.shard) {
-            backlog.events -= 1;
-            backlog.bytes -= turn.bytes;
+        for &(shard, bytes) in &turn.sizes {
+            if let Some(backlog) = state.backlogs.get_mut(&shard) {
+                backlog.events -= 1;
+                backlog.bytes -= bytes;
+            }
         }
 
         if state
@@ -217,12 +282,18 @@ impl EventQueues {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::runner::parse_event;
     use std::{sync::Arc, time::Duration};
+    use twilight_model::{
+        gateway::{event::Event, payload::incoming::GuildDelete},
+        id::Id,
+    };
 
     const BUSY: Route = Route::Guild(1);
     const QUIET: Route = Route::Guild(2);
 
-    /// A job of `shard` whose payload has `bytes` bytes.
+    /// A job of `shard` whose payload has `bytes` bytes, without a typed
+    /// event: it touches nothing in the cache.
     fn job(shard: u32, seq: u64, bytes: usize) -> Job {
         Job {
             shard,
@@ -234,7 +305,31 @@ mod tests {
         }
     }
 
-    /// The next event if there is one now.
+    /// A job whose cache update may touch any key, so it is taken alone.
+    fn alone(seq: u64) -> Job {
+        let event = Event::GuildDelete(GuildDelete {
+            id: Id::new(1),
+            unavailable: Some(true),
+        });
+        Job {
+            event: Some(event),
+            ..job(0, seq, 1)
+        }
+    }
+
+    /// A presence update of `user`, whose cache update touches only that
+    /// user's presence.
+    fn presence(seq: u64, user: u64) -> Job {
+        let json = format!(
+            r#"{{"op":0,"t":"PRESENCE_UPDATE","s":{seq},"d":{{"guild_id":"1","user":{{"id":"{user}"}},"status":"online","activities":[],"client_status":{{}}}}}}"#
+        );
+        Job {
+            event: parse_event(&json).unwrap(),
+            ..job(0, seq, 1)
+        }
+    }
+
+    /// The next run if there is one now.
     async fn take_now(queues: &EventQueues) -> Option<Taken> {
         tokio::time::timeout(Duration::from_millis(20), queues.take())
             .await
@@ -242,22 +337,27 @@ mod tests {
             .flatten()
     }
 
-    async fn seq_now(queues: &EventQueues) -> Option<u64> {
-        take_now(queues).await.and_then(|taken| taken.job.seq)
+    fn seqs(taken: &Taken) -> Vec<u64> {
+        taken.jobs.iter().filter_map(|job| job.seq).collect()
     }
 
-    /// The next event of a route is given out only once the one before it was
+    /// The first sequence of the next run if there is one now.
+    async fn seq_now(queues: &EventQueues) -> Option<u64> {
+        take_now(queues).await.and_then(|taken| taken.jobs[0].seq)
+    }
+
+    /// The next run of a route is given out only once the one before it was
     /// processed, however many workers ask.
     #[tokio::test]
-    async fn a_route_gives_out_one_event_at_a_time() {
+    async fn a_route_gives_out_one_run_at_a_time() {
         let queues = EventQueues::default();
         for seq in 1..=3 {
-            queues.push(BUSY, job(0, seq, 1));
+            queues.push(BUSY, alone(seq));
         }
 
         for seq in 1..=3 {
             let taken = take_now(&queues).await.expect("the next event");
-            assert_eq!(taken.job.seq, Some(seq));
+            assert_eq!(seqs(&taken), [seq]);
             assert_eq!(seq_now(&queues).await, None, "before {seq} was processed");
             queues.finish(&taken.turn);
         }
@@ -278,8 +378,41 @@ mod tests {
         assert_eq!(seq_now(&queues).await, Some(2));
     }
 
+    /// A run takes the events behind the first one up to the first that
+    /// touches a key of the run again.
+    #[tokio::test]
+    async fn a_run_ends_before_an_event_of_a_key_it_has() {
+        let queues = EventQueues::default();
+        queues.push(BUSY, presence(1, 10));
+        queues.push(BUSY, presence(2, 11));
+        queues.push(BUSY, job(0, 3, 1));
+        queues.push(BUSY, presence(4, 10));
+        queues.push(BUSY, presence(5, 12));
+
+        let first = take_now(&queues).await.expect("a run");
+        assert_eq!(seqs(&first), [1, 2, 3]);
+        queues.finish(&first.turn);
+        let second = take_now(&queues).await.expect("the next run");
+        assert_eq!(seqs(&second), [4, 5]);
+    }
+
+    /// An event that may touch more keys is not taken with others.
+    #[tokio::test]
+    async fn an_event_that_may_touch_more_keys_runs_alone() {
+        let queues = EventQueues::default();
+        queues.push(BUSY, presence(1, 10));
+        queues.push(BUSY, alone(2));
+        queues.push(BUSY, presence(3, 11));
+
+        for expected in [[1], [2], [3]] {
+            let taken = take_now(&queues).await.expect("a run");
+            assert_eq!(seqs(&taken), expected);
+            queues.finish(&taken.turn);
+        }
+    }
+
     /// A route with many events waiting does not hold up the others: routes
-    /// take turns.
+    /// take turns, one run of at most `MAX_RUN` events each.
     #[tokio::test]
     async fn routes_take_turns() {
         let queues = EventQueues::default();
@@ -289,13 +422,22 @@ mod tests {
         queues.push(QUIET, job(0, 9000, 1));
         queues.push(Route::Unrouted, job(0, 9001, 1));
 
-        let mut order = Vec::new();
+        let mut runs = Vec::new();
         for _ in 0..5 {
-            let taken = take_now(&queues).await.expect("an event");
-            order.push(taken.job.seq.unwrap());
+            let taken = take_now(&queues).await.expect("a run");
+            runs.push((seqs(&taken)[0], taken.jobs.len()));
             queues.finish(&taken.turn);
         }
-        assert_eq!(order, [1, 9000, 9001, 2, 3]);
+        assert_eq!(
+            runs,
+            [
+                (1, MAX_RUN),
+                (9000, 1),
+                (9001, 1),
+                (33, MAX_RUN),
+                (65, MAX_RUN)
+            ]
+        );
     }
 
     /// The backlog of a shard counts its events until they were processed,
@@ -311,10 +453,27 @@ mod tests {
         assert_eq!(queues.backlog(1), backlog(1, 3));
         assert_eq!(queues.backlog(2), Backlog::default());
 
-        let taken = take_now(&queues).await.expect("the first event");
+        let taken = take_now(&queues).await.expect("the first run");
+        assert_eq!(seqs(&taken), [1, 2]);
         assert_eq!(queues.backlog(0), backlog(2, 120), "still in memory");
         queues.finish(&taken.turn);
-        assert_eq!(queues.backlog(0), backlog(1, 20));
+        assert_eq!(queues.backlog(0), Backlog::default());
+        assert_eq!(queues.backlog(1), backlog(1, 3));
+    }
+
+    /// Events without a guild of several shards share a route, and a run
+    /// counts against each event's shard.
+    #[tokio::test]
+    async fn a_run_counts_against_the_shard_of_each_event() {
+        let queues = EventQueues::default();
+        queues.push(Route::Unrouted, job(0, 1, 10));
+        queues.push(Route::Unrouted, job(1, 2, 20));
+
+        let taken = take_now(&queues).await.expect("a run");
+        assert_eq!(seqs(&taken), [1, 2]);
+        queues.finish(&taken.turn);
+        assert_eq!(queues.backlog(0), Backlog::default());
+        assert_eq!(queues.backlog(1), Backlog::default());
     }
 
     #[tokio::test]
@@ -348,14 +507,14 @@ mod tests {
             let queues = queues.clone();
             async move { queues.drained_to(0, 10).await }
         });
-        let first = take_now(&queues).await.expect("the first event");
+        let first = take_now(&queues).await.expect("the first run");
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiting.is_finished(), "taken is not processed");
 
         queues.finish(&first.turn);
         tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
-            .expect("resolves once the first event was processed")
+            .expect("resolves once the first run was processed")
             .unwrap();
     }
 
@@ -364,8 +523,8 @@ mod tests {
     #[tokio::test]
     async fn closed_queues_are_drained_before_the_workers_stop() {
         let queues = EventQueues::default();
-        queues.push(BUSY, job(0, 1, 1));
-        queues.push(BUSY, job(0, 2, 1));
+        queues.push(BUSY, alone(1));
+        queues.push(BUSY, alone(2));
         let first = take_now(&queues).await.expect("the first event");
         queues.close();
 
@@ -373,7 +532,7 @@ mod tests {
         assert!(pending.is_err(), "the second event is still to come");
         queues.finish(&first.turn);
         let second = queues.take().await.expect("the second event");
-        assert_eq!(second.job.seq, Some(2));
+        assert_eq!(seqs(&second), [2]);
         queues.finish(&second.turn);
         assert!(queues.take().await.is_none());
 

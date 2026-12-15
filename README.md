@@ -67,15 +67,19 @@ Configuration is read from environment variables (or `.env`); see
   128 (about 60k/s from 32 before confirms). Raise it (up to 1024) when
   `gateway_queued_events` grows while `gateway_longest_queue` stays low: many
   guilds then wait for a worker. It does not help one busy guild: a guild's
-  events are processed one at a time, to stay in order, so a guild is capped
-  at one worker's rate (presence updates of a large guild, which the
+  events are published one at a time, to stay in order, so a guild is capped
+  at one worker's confirmed rate (presence updates of a large guild, which the
   `INTENTS` of `.env.example` include, can exceed it). Only faster confirms
   (the broker's disk) lift that cap. The numbers depend on the disk: compare
   the production peak of `gateway_events` with a measurement on the
   production broker.
 - Every guild (and DM channel) has an event queue of its own, and the workers
-  take one event of each in turn, so a guild that is slow or busy delays its
-  own events only. A guild with 1024 events waiting is logged
+  take one run of events of each in turn, so a guild that is slow or busy
+  delays its own events only. A run is up to 32 events in a row whose cache
+  updates touch different keys (presence, voice state and member updates of
+  different users, messages, and events that are not cached); their cache
+  updates run at the same time, then they are published in order. Any other
+  event is processed on its own. A guild with 1024 events waiting is logged
   (`1024 events of guild N are waiting; they are published late`). The queues
   have no length limit; what is limited is the payloads a shard has queued,
   256 MiB (`runner::MAX_QUEUED_BYTES`). Past that the shard logs

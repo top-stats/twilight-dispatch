@@ -7,9 +7,10 @@
 //! every removed channel and thread, and `GUILD_EMOJIS_UPDATE` reads the
 //! guild's whole key index), followed by one atomic write ([`batch::Batch`],
 //! or one script for an edit of a previous session, see [`update_stale`]).
-//! Events of one guild are applied in order, one at a time (see
-//! [`crate::gateway::event_queue`]), which makes the read-modify-write updates here
-//! safe.
+//! Events of one guild are applied in order (see
+//! [`crate::gateway::event_queue`]); only events whose updates touch different
+//! keys ([`only_key`]) are applied at the same time. That makes the
+//! read-modify-write updates here safe.
 //!
 //! READY is the exception: it commits the bot user and the guild stubs in one
 //! transaction, then removes each stale guild of the shard in a transaction
@@ -875,6 +876,29 @@ pub async fn update<C: ConnectionLike + Send>(
     Ok(outcome)
 }
 
+/// The one key [`update`] reads and writes for `event`, besides adding it to
+/// or removing it from index sets and the expiry zset. `None` when the update
+/// may touch other keys, or keys that depend on what is cached.
+///
+/// Updates of events with different keys can run at the same time: each
+/// reads and writes what it would one after the other, and their index and
+/// expiry entries are for different keys. [`update_stale`] touches the same
+/// key as [`update`].
+pub fn only_key(event: &Event) -> Option<String> {
+    match event {
+        Event::PresenceUpdate(data) => Some(presence_key(data.guild_id, data.user.id())),
+        Event::MemberUpdate(data) => Some(member_key(data.guild_id, data.user.id)),
+        Event::VoiceStateUpdate(data) => {
+            let guild_id = data.guild_id?;
+            Some(voice_key(guild_id, data.user_id))
+        }
+        Event::MessageCreate(data) => Some(message_key(data.channel_id, data.id)),
+        Event::MessageUpdate(data) => Some(message_key(data.channel_id, data.id)),
+        Event::MessageDelete(data) => Some(message_key(data.channel_id, data.id)),
+        _ => None,
+    }
+}
+
 /// SET a key and refresh its expiry, only if the key exists. Index sets are
 /// left alone: an existing key is indexed already, and removals delete a
 /// key, its index entries and its expiry in one transaction. Running before
@@ -1166,6 +1190,165 @@ mod tests {
 
         let full = json!({"user": {"id": "1", "username": "new"}, "status": "dnd"});
         assert_eq!(merge_presence(None, full.clone()), full);
+    }
+
+    /// A connection that records every command and answers a GET with `{}`,
+    /// as for a key that is cached.
+    #[derive(Default)]
+    struct Recorder {
+        commands: Vec<Vec<String>>,
+    }
+
+    impl Recorder {
+        fn record(&mut self, cmd: &redis::Cmd) {
+            let args = cmd.args_iter().filter_map(|arg| match arg {
+                redis::Arg::Simple(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+                _ => None,
+            });
+            self.commands.push(args.collect());
+        }
+    }
+
+    impl ConnectionLike for Recorder {
+        fn req_packed_command<'a>(
+            &'a mut self,
+            cmd: &'a redis::Cmd,
+        ) -> redis::RedisFuture<'a, redis::Value> {
+            self.record(cmd);
+            Box::pin(async { Ok(redis::Value::BulkString(b"{}".to_vec())) })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            pipeline: &'a redis::Pipeline,
+            _offset: usize,
+            count: usize,
+        ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+            for cmd in pipeline.cmd_iter() {
+                self.record(cmd);
+            }
+            Box::pin(async move { Ok(vec![redis::Value::Array(Vec::new()); count]) })
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    /// Whether `command` reads or writes only `key`, or adds it to or removes
+    /// it from an index set or the expiry zset.
+    fn touches_only(command: &[String], key: &str) -> bool {
+        let Some((name, args)) = command.split_first() else {
+            return false;
+        };
+        match name.as_str() {
+            "GET" | "DEL" => args == [key],
+            "MSET" => args.len() == 2 && args[0] == key,
+            "SADD" | "SREM" | "ZREM" => args.len() == 2 && args[1] == key,
+            "ZADD" => args.len() == 3 && args[2] == key,
+            _ => false,
+        }
+    }
+
+    fn dispatch(kind: &str, d: &Value) -> Event {
+        let json = format!(r#"{{"op":0,"t":"{kind}","s":1,"d":{d}}}"#);
+        crate::gateway::runner::parse_event(&json)
+            .unwrap()
+            .expect("an event")
+    }
+
+    /// The events `only_key` names one key for, in every form their updates
+    /// take.
+    fn single_key_events() -> Vec<(&'static str, Value)> {
+        let user = json!({"id": "2", "username": "u", "discriminator": "0", "avatar": null});
+        let message = json!({
+            "id": "1", "channel_id": "3", "guild_id": "4", "type": 0, "content": "hi",
+            "author": user, "timestamp": "2024-01-01T00:00:00.000000+00:00",
+            "edited_timestamp": null, "tts": false, "mention_everyone": false,
+            "mentions": [], "mention_roles": [], "attachments": [], "embeds": [],
+            "pinned": false,
+        });
+        let presence = |user: &Value, status: &str| {
+            json!({"guild_id": "4", "user": user, "status": status, "activities": [],
+                "client_status": {"desktop": status}})
+        };
+        let voice = |channel: Value| {
+            json!({"guild_id": "4", "channel_id": channel, "user_id": "2", "session_id": "s",
+                "deaf": false, "mute": false, "self_deaf": false, "self_mute": false,
+                "self_video": false, "suppress": false, "request_to_speak_timestamp": null})
+        };
+        vec![
+            ("PRESENCE_UPDATE", presence(&user, "online")),
+            ("PRESENCE_UPDATE", presence(&json!({"id": "2"}), "idle")),
+            ("PRESENCE_UPDATE", presence(&json!({"id": "2"}), "offline")),
+            (
+                "GUILD_MEMBER_UPDATE",
+                json!({"guild_id": "4", "roles": [], "user": user, "nick": null,
+                    "joined_at": "2024-01-01T00:00:00.000000+00:00"}),
+            ),
+            ("VOICE_STATE_UPDATE", voice(json!("5"))),
+            ("VOICE_STATE_UPDATE", voice(Value::Null)),
+            ("MESSAGE_CREATE", message.clone()),
+            ("MESSAGE_UPDATE", message),
+            (
+                "MESSAGE_DELETE",
+                json!({"id": "1", "channel_id": "3", "guild_id": "4"}),
+            ),
+        ]
+    }
+
+    /// What `only_key` promises: the update of its events reads and writes
+    /// that key, and gives index sets and the expiry zset entries for it
+    /// only. Updates of events with different keys can then run at the same
+    /// time.
+    #[tokio::test]
+    async fn single_key_updates_touch_only_their_key() {
+        for member_ttl in [0, 60_000] {
+            let state = StateConfig {
+                enabled: true,
+                member: true,
+                member_ttl,
+                message: true,
+                message_ttl: 60_000,
+                presence: true,
+                emoji: true,
+                voice: true,
+                old: true,
+            };
+            let ctx = UpdateContext {
+                state: &state,
+                bot_id: None,
+                now_ms: 1_800_000_000_000,
+            };
+            for (kind, d) in single_key_events() {
+                let mut event = dispatch(kind, &d);
+                let key = stored_key(&only_key(&event).expect(kind));
+                let mut conn = Recorder::default();
+                update(&mut conn, &mut event, &ctx).await.unwrap();
+                assert!(conn.commands.len() > 1, "{kind} reads and writes");
+                for command in &conn.commands {
+                    assert!(touches_only(command, &key), "{kind}: {command:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn events_that_touch_more_keys_have_no_single_key() {
+        let chunk = json!({"guild_id": "4", "members": [], "chunk_index": 0, "chunk_count": 1});
+        let add = json!({"guild_id": "4", "roles": [], "user": {"id": "2", "username": "u",
+            "discriminator": "0", "avatar": null}, "deaf": false, "mute": false, "flags": 0,
+            "joined_at": "2024-01-01T00:00:00.000000+00:00"});
+        let voice_outside_a_guild = json!({"channel_id": "5", "user_id": "2", "session_id": "s",
+            "deaf": false, "mute": false, "self_deaf": false, "self_mute": false,
+            "self_video": false, "suppress": false, "request_to_speak_timestamp": null});
+        for (kind, d) in [
+            ("GUILD_MEMBERS_CHUNK", chunk),
+            ("GUILD_MEMBER_ADD", add),
+            ("VOICE_STATE_UPDATE", voice_outside_a_guild),
+        ] {
+            assert_eq!(only_key(&dispatch(kind, &d)), None, "{kind}");
+        }
     }
 }
 
