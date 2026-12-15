@@ -1,6 +1,7 @@
 //! Discord gateway: shard creation, the identify queue, per-shard runners,
-//! their guild member requests and ordered workers.
+//! their guild member requests, the event queues and the workers.
 
+pub mod event_queue;
 pub mod members;
 pub mod payload;
 pub mod queue;

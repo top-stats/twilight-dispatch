@@ -3,7 +3,8 @@
 //! Metric names of earlier versions are unchanged. New: `gateway_commands`,
 //! `gateway_parse_errors`, `state_update_errors`, `amqp_publish_failures`,
 //! `amqp_reconnects`, `amqp_connected`, `gateway_shard_fatal`,
-//! `gateway_shard_silence_seconds`, `state_threads`, `gateway_member_requests`.
+//! `gateway_shard_silence_seconds`, `state_threads`, `gateway_member_requests`,
+//! `gateway_queued_events`, `gateway_queued_bytes`, `gateway_longest_queue`.
 //! Every metric's name, type, help and labels are pinned by
 //! `tests/snapshots/contract__prometheus_metric_names.snap`.
 
@@ -14,7 +15,10 @@ use crate::{
         CHANNEL_KEY, EMOJI_KEY, GUILD_KEY, MEMBER_KEY, MESSAGE_KEY, METRICS_JOB_INTERVAL_MS,
         PRESENCE_KEY, ROLE_KEY, THREAD_KEY, VOICE_KEY,
     },
-    gateway::registry::{Registry, ShardSnapshot, STATUS_LABELS},
+    gateway::{
+        event_queue::EventQueues,
+        registry::{Registry, ShardSnapshot, STATUS_LABELS},
+    },
     models::ApiResult,
 };
 
@@ -352,6 +356,23 @@ counter_vec!(
     "Guild member requests (opcode 8) by outcome (sent, done, rate limited, timeout, dropped)",
     &["result"]
 );
+gauge_vec!(
+    QUEUED_EVENTS,
+    "gateway_queued_events",
+    "Events a shard received that are not published yet",
+    &["shard"]
+);
+gauge_vec!(
+    QUEUED_BYTES,
+    "gateway_queued_bytes",
+    "Payload bytes of the events a shard received that are not published yet",
+    &["shard"]
+);
+gauge!(
+    LONGEST_QUEUE,
+    "gateway_longest_queue",
+    "Events waiting in the longest event queue (of one guild or DM channel)"
+);
 
 /// Every metric above. One left out is only registered on its first use; a
 /// unit test checks that none is.
@@ -380,6 +401,9 @@ static ALL: &[&dyn Register] = &[
     &SHARD_FATAL,
     &SHARD_SILENCE,
     &MEMBER_REQUESTS,
+    &QUEUED_EVENTS,
+    &QUEUED_BYTES,
+    &LONGEST_QUEUE,
 ];
 
 /// Each state gauge and the cache type it counts (the size of the
@@ -611,6 +635,7 @@ pub async fn run_jobs<C: ConnectionLike + Send>(
     mut conn: C,
     registry: Arc<Registry>,
     amqp: Arc<Amqp>,
+    queues: Arc<EventQueues>,
     shard_silence: Duration,
 ) {
     loop {
@@ -631,7 +656,16 @@ pub async fn run_jobs<C: ConnectionLike + Send>(
             SHARD_SILENCE
                 .with_label_values(&[label.as_str()])
                 .set(snapshot.silence().map_or(0, |s| gauge_value(s.as_secs())));
+            let backlog = queues.backlog(*shard);
+            QUEUED_EVENTS
+                .with_label_values(&[label.as_str()])
+                .set(gauge_value(backlog.events));
+            QUEUED_BYTES
+                .with_label_values(&[label.as_str()])
+                .set(gauge_value(backlog.bytes));
         }
+        let longest = queues.longest().map_or(0, |(_, waiting)| waiting);
+        LONGEST_QUEUE.set(gauge_value(longest));
         for (status, count) in statuses {
             GATEWAY_STATUSES.with_label_values(&[status]).set(count);
         }

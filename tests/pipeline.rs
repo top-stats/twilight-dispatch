@@ -170,9 +170,8 @@ async fn events_are_cached_before_they_are_published() {
     ));
     let (queues, workers) = worker::spawn(4, ctx);
 
-    // Same guild, so the same worker and strict order.
+    // Same guild, so strict order.
     let guild_id = 1000u64;
-    let target = twilight_dispatch::gateway::payload::Route::Guild(guild_id).worker(4);
     let joins_before = GUILD_EVENTS.with_label_values(&["Join"]).get();
     let jobs = vec![
         job(&handle, "GUILD_CREATE", 2, guild(guild_id, "g"), true),
@@ -209,9 +208,9 @@ async fn events_are_cached_before_they_are_published() {
     ];
     assert_eq!(handle.in_flight(), 6);
     for job in jobs {
-        queues[target].send(job).await.unwrap();
+        queues.push(Route::Guild(guild_id), job);
     }
-    drop(queues);
+    queues.close();
     for worker in workers {
         worker.await.unwrap();
     }
@@ -276,7 +275,6 @@ async fn each_event_is_in_the_cache_when_it_is_published() {
     let (queues, workers) = worker::spawn(4, Arc::new(ctx));
 
     let guild_id = 1000u64;
-    let target = Route::Guild(guild_id).worker(4);
     let jobs = vec![
         job(&handle, "GUILD_CREATE", 2, guild(guild_id, "g"), true),
         job(
@@ -303,9 +301,9 @@ async fn each_event_is_in_the_cache_when_it_is_published() {
         job(&handle, "GUILD_CREATE", 6, guild(guild_id, "g"), true),
     ];
     for job in jobs {
-        queues[target].send(job).await.unwrap();
+        queues.push(Route::Guild(guild_id), job);
     }
-    drop(queues);
+    queues.close();
     for worker in workers {
         worker.await.unwrap();
     }
@@ -414,13 +412,8 @@ async fn a_stalled_redis_is_probed_by_one_worker_at_a_time() {
     // One context, so one breaker, for every worker, as in production.
     let ctx = Arc::new(context(conn.clone(), registry, recorder.clone(), timeout));
     let (queues, workers) = worker::spawn(WORKERS, ctx.clone());
-    let guilds: Vec<u64> = (0..WORKERS)
-        .map(|w| {
-            (1000u64..)
-                .find(|&g| Route::Guild(g).worker(WORKERS) == w)
-                .unwrap()
-        })
-        .collect();
+    // As many guilds as workers, so every worker has one to process.
+    let guilds: Vec<u64> = (1000..).take(WORKERS).collect();
 
     let pause = Duration::from_millis(3000);
     let before = update_errors("timeout");
@@ -429,11 +422,11 @@ async fn a_stalled_redis_is_probed_by_one_worker_at_a_time() {
     let (mut seq, mut opened, mut first_wave) = (1, None, None);
     // A steady stream for every worker until the pause is over.
     while started.elapsed() < pause + Duration::from_millis(200) {
-        for (worker, guild) in guilds.iter().enumerate() {
+        for guild in &guilds {
             seq += 1;
             let d = message(seq, guild + 3, Some(*guild), "x");
             let job = job(&handle, "MESSAGE_CREATE", seq, d, true);
-            queues[worker].send(job).await.unwrap();
+            queues.push(Route::Guild(*guild), job);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
         match opened {
@@ -455,11 +448,11 @@ async fn a_stalled_redis_is_probed_by_one_worker_at_a_time() {
     seq += 1;
     let last = format!("message:{}:{seq}", guilds[0] + 3);
     let d = message(seq, guilds[0] + 3, Some(guilds[0]), "x");
-    queues[0]
-        .send(job(&handle, "MESSAGE_CREATE", seq, d, true))
-        .await
-        .unwrap();
-    drop(queues);
+    queues.push(
+        Route::Guild(guilds[0]),
+        job(&handle, "MESSAGE_CREATE", seq, d, true),
+    );
+    queues.close();
     for worker in workers {
         worker.await.unwrap();
     }
@@ -535,6 +528,162 @@ async fn failed_publishes_hold_the_resume_point() {
     assert_eq!(handle.in_flight(), 0);
     // A restart now resumes before the lost event so Discord replays it.
     assert_eq!(handle.session_info().unwrap().sequence, 1);
+}
+
+/// A presence update of `user`: with the full user in the first round, as
+/// only its `id` afterwards (as Discord sends most of them).
+fn presence_of(user: u64, status: &str, full: bool) -> Value {
+    let mut presence = presence(1000, user, status);
+    if full {
+        presence["user"] = common::user(user, &format!("user{user}"));
+    }
+    presence
+}
+
+/// The presence updates of a busy guild are taken in runs of different users
+/// (see event_queue::take_run) and cached at the same time. Each is still
+/// published in order, with the presence its user had before it, a partial
+/// user is completed from the cache, and every sequence is completed.
+#[tokio::test]
+async fn runs_of_a_busy_guild_keep_the_order_and_each_old_value() {
+    let _serial = SERIAL.lock().await;
+    let Some(mut conn) = redis(8).await else {
+        return;
+    };
+    let handle = Arc::new(ShardHandle::new(0, None, Some(1)));
+    handle.update(|s| s.session_id = Some("abc".into()));
+    let registry = Arc::new(Registry::new([handle.clone()]));
+    let recorder = Arc::new(Recorder::default());
+    let ctx = context(
+        conn.clone(),
+        registry,
+        recorder.clone(),
+        Duration::from_secs(5),
+    );
+    let (queues, workers) = worker::spawn(4, Arc::new(ctx));
+
+    let statuses = ["online", "idle", "dnd"];
+    let mut seq = 1;
+    let mut expected = Vec::new();
+    for round in 0..4 {
+        for (index, user) in [1u64, 2, 3].into_iter().enumerate() {
+            seq += 1;
+            let status = statuses[(round + index) % 3];
+            let d = presence_of(user, status, round == 0);
+            queues.push(
+                Route::Guild(1000),
+                job(&handle, "PRESENCE_UPDATE", seq, d, true),
+            );
+            expected.push((seq, Some((user, status))));
+        }
+        seq += 1;
+        let typing = json!({"channel_id": "1003", "guild_id": "1000", "user_id": "1"});
+        queues.push(
+            Route::Guild(1000),
+            job(&handle, "TYPING_START", seq, typing, false),
+        );
+        expected.push((seq, None));
+    }
+    queues.close();
+    for worker in workers {
+        worker.await.unwrap();
+    }
+
+    let published = recorder.published.lock().unwrap().clone();
+    let ids: Vec<String> = published
+        .iter()
+        .filter_map(|(_, _, id)| id.clone())
+        .collect();
+    let expected_ids: Vec<String> = expected
+        .iter()
+        .map(|(seq, _)| format!("0:s1:{seq}"))
+        .collect();
+    assert_eq!(ids, expected_ids, "published in gateway order");
+
+    let mut last = std::collections::HashMap::new();
+    for ((_, body, id), (_, presence)) in published.iter().zip(&expected) {
+        let Some((user, status)) = presence else {
+            continue;
+        };
+        match last.insert(*user, *status) {
+            None => assert!(body.get("old").is_none(), "{id:?}: nothing cached before"),
+            Some(before) => {
+                assert_eq!(body["old"]["status"], before, "{id:?}");
+                assert_eq!(
+                    body["old"]["user"]["username"],
+                    format!("user{user}"),
+                    "{id:?}"
+                );
+            }
+        }
+    }
+
+    for (user, status) in last {
+        let cached = get(&mut conn, &format!("presence:1000:{user}"))
+            .await
+            .unwrap();
+        assert_eq!(cached["status"], status);
+        assert_eq!(cached["user"]["username"], format!("user{user}"));
+    }
+    assert_eq!(handle.in_flight(), 0);
+    assert_eq!(handle.session_info().unwrap().sequence, seq);
+}
+
+/// Fails the event with one message id.
+struct FailOne {
+    message_id: String,
+    published: Mutex<Vec<String>>,
+}
+
+impl Publisher for FailOne {
+    async fn publish(
+        &self,
+        _routing_key: &str,
+        _payload: Vec<u8>,
+        message_id: Option<String>,
+    ) -> ApiResult<()> {
+        let message_id = message_id.unwrap_or_default();
+        if message_id == self.message_id {
+            return Err("broker down".into());
+        }
+        self.published.lock().unwrap().push(message_id);
+        Ok(())
+    }
+}
+
+/// An event of a run that is not published keeps the resume point before it,
+/// while the events after it in the run are published and completed.
+#[tokio::test]
+async fn a_failed_publish_in_a_run_holds_the_resume_point_before_it() {
+    let _serial = SERIAL.lock().await;
+    let Some(conn) = redis(9).await else {
+        return;
+    };
+    let handle = Arc::new(ShardHandle::new(0, None, Some(1)));
+    handle.update(|s| s.session_id = Some("abc".into()));
+    let registry = Arc::new(Registry::new([handle.clone()]));
+    let publisher = Arc::new(FailOne {
+        message_id: "0:s1:3".into(),
+        published: Mutex::default(),
+    });
+    let ctx = context(conn, registry, publisher.clone(), Duration::from_secs(5));
+    let (queues, workers) = worker::spawn(1, Arc::new(ctx));
+
+    for (seq, user) in [(2, 1), (3, 2), (4, 3)] {
+        let d = presence_of(user, "online", true);
+        queues.push(
+            Route::Guild(1000),
+            job(&handle, "PRESENCE_UPDATE", seq, d, true),
+        );
+    }
+    queues.close();
+    for worker in workers {
+        worker.await.unwrap();
+    }
+
+    assert_eq!(*publisher.published.lock().unwrap(), ["0:s1:2", "0:s1:4"]);
+    assert_eq!(handle.in_flight(), 0);
+    assert_eq!(handle.session_info().unwrap().sequence, 2);
 }
 
 #[tokio::test]

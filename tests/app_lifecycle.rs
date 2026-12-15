@@ -396,9 +396,11 @@ async fn without_a_shard_range_saved_sessions_are_not_resumed() {
 }
 
 /// A Redis that stops answering (paused here for longer than the whole
-/// shutdown) holds up neither the workers' drain nor the final save past
-/// their budgets. The shards still close resumably and in time, and the
-/// shutdown ends well within Docker's 10 s grace period.
+/// shutdown) holds up neither the events still queued nor the final save past
+/// their budgets: the event that waits for Redis gets the time until that
+/// fails, and is then published without its cache update. The shards still
+/// close resumably and in time, and the shutdown ends well within Docker's
+/// 10 s grace period.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_redis_cannot_hold_up_the_shutdown() {
     let _serial = SERIAL.lock().await;
@@ -426,8 +428,11 @@ async fn a_stalled_redis_cannot_hold_up_the_shutdown() {
     app.stop().await.expect("clean shutdown");
     let took = stopping.elapsed();
     let text = logs.text();
-    let undrained = "Workers did not drain in time; unpublished events will be replayed on resume";
-    assert!(text.contains(undrained), "{text}");
+    let waited = "[Shard 0] 1 events are still queued after closing";
+    assert!(text.contains(waited), "{text}");
+    let failed = "Failed to update state for GuildCreate";
+    assert!(text.contains(failed), "{text}");
+    assert!(!text.contains("Workers did not drain in time"), "{text}");
     assert!(text.contains("Timed out saving sessions"), "{text}");
     assert!(
         !text.contains("Some shards did not close in time"),

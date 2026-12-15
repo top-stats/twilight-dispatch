@@ -56,6 +56,12 @@ expression: families
     "type": "GAUGE"
   },
   {
+    "help": "Events waiting in the longest event queue (of one guild or DM channel)",
+    "labels": [],
+    "name": "gateway_longest_queue",
+    "type": "GAUGE"
+  },
+  {
     "help": "Guild member requests (opcode 8) by outcome (sent, done, rate limited, timeout, dropped)",
     "labels": [
       "result"
@@ -70,6 +76,22 @@ expression: families
     ],
     "name": "gateway_parse_errors",
     "type": "COUNTER"
+  },
+  {
+    "help": "Payload bytes of the events a shard received that are not published yet",
+    "labels": [
+      "shard"
+    ],
+    "name": "gateway_queued_bytes",
+    "type": "GAUGE"
+  },
+  {
+    "help": "Events a shard received that are not published yet",
+    "labels": [
+      "shard"
+    ],
+    "name": "gateway_queued_events",
+    "type": "GAUGE"
   },
   {
     "help": "Discord shard connection events",

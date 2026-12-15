@@ -1,13 +1,23 @@
-//! Ordered workers: apply events to the cache, then publish them.
+//! Workers: apply events to the cache, then publish them.
 //!
-//! Every event of one guild is sent to the same worker (see
-//! [`super::payload::Route`]), so cache updates and publishes of a guild happen
-//! in gateway order, and a consumer that reads the cache after receiving an
-//! event sees that event applied if its cache update succeeded (a skipped or
-//! failed update is not applied, and one that timed out may still be applied
-//! after the event was published). Different guilds are processed in parallel.
+//! The workers take the events out of one queue per guild, in runs, and a
+//! run only once the one before it in its queue was processed (see
+//! [`super::event_queue`]). The events of a run touch different cache keys:
+//! their cache updates run at the same time, then they are published in
+//! order. So publishes of a guild happen in gateway order, and so do the
+//! cache updates that could affect each other. A consumer that reads the
+//! cache after receiving an event sees that event applied if its cache update
+//! succeeded (a skipped or failed update is not applied, and one that timed
+//! out may still be applied after the event was published), and may see later
+//! events of its run applied, which touch other keys. Different guilds are
+//! processed in parallel.
 
-use super::{payload, registry::Registry, seq::SeqToken};
+use super::{
+    event_queue::{EventQueues, Taken},
+    payload,
+    registry::Registry,
+    seq::SeqToken,
+};
 use crate::{
     cache::{self, Outcome, UpdateContext},
     config::StateConfig,
@@ -17,6 +27,7 @@ use crate::{
     util::Throttle,
 };
 
+use futures_util::future::join_all;
 use redis::aio::ConnectionLike;
 use serde_json::Value;
 use std::{
@@ -24,20 +35,13 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::task::JoinHandle;
 use tracing::warn;
 use twilight_model::{
     gateway::{event::Event, payload::incoming::GuildCreate},
     id::{marker::UserMarker, Id},
 };
 
-/// Per-worker queue length. A shard whose next event does not fit its
-/// worker's queue holds its later events in memory, in order, and keeps
-/// reading; only past `runner::MAX_HELD_BYTES` of them is it paused (closed
-/// resumably; see `runner`) until the queue drains. The worker queues
-/// together hold up to `WORKERS * QUEUE` events (each a raw payload plus its
-/// typed event).
-pub const QUEUE: usize = 1024;
 /// How long cache updates are skipped after one failed.
 pub const BREAKER_COOLDOWN: Duration = Duration::from_secs(1);
 
@@ -221,9 +225,9 @@ pub struct WorkerContext<C, P> {
     pub publish_errors: Throttle,
 }
 
-/// Start `count` workers (at least one: the runner indexes into the returned
-/// queues). Returns their queues and join handles; the workers stop once
-/// every sender is dropped and their queues are drained.
+/// Start `count` workers (at least one, or nothing would be published).
+/// Returns the queues they take events from and their join handles; the
+/// workers stop once the queues are closed and drained.
 ///
 /// # Panics
 ///
@@ -231,23 +235,42 @@ pub struct WorkerContext<C, P> {
 pub fn spawn<C, P>(
     count: usize,
     ctx: Arc<WorkerContext<C, P>>,
-) -> (Vec<mpsc::Sender<Job>>, Vec<JoinHandle<()>>)
+) -> (Arc<EventQueues>, Vec<JoinHandle<()>>)
 where
     C: ConnectionLike + Clone + Send + Sync + 'static,
     P: Publisher,
 {
-    std::iter::repeat_n(ctx, count.max(1))
+    let queues = Arc::new(EventQueues::default());
+    let workers = std::iter::repeat_n(ctx, count.max(1))
         .map(|ctx| {
-            let (tx, mut rx) = mpsc::channel::<Job>(QUEUE);
-            let handle = tokio::spawn(async move {
-                let mut conn = ctx.redis.clone();
-                while let Some(job) = rx.recv().await {
-                    process(&ctx, &mut conn, job).await;
+            let queues = queues.clone();
+            tokio::spawn(async move {
+                while let Some(Taken { jobs, turn }) = queues.take().await {
+                    process_run(&ctx, jobs).await;
+                    queues.finish(&turn);
                 }
-            });
-            (tx, handle)
+            })
         })
-        .unzip()
+        .collect();
+    (queues, workers)
+}
+
+/// Cache and publish the jobs a worker took at once (see
+/// [`EventQueues::take`]): their cache updates touch different keys and run
+/// at the same time, each on its own clone of the connection; then they are
+/// published in order, as [`process`] does.
+async fn process_run<C, P>(ctx: &WorkerContext<C, P>, jobs: Vec<Job>)
+where
+    C: ConnectionLike + Clone + Send,
+    P: Publisher,
+{
+    let updates = jobs.into_iter().map(|job| async move {
+        let mut conn = ctx.redis.clone();
+        apply(ctx, &mut conn, job).await
+    });
+    for applied in join_all(updates).await {
+        publish_applied(ctx, applied).await;
+    }
 }
 
 /// Cache and publish one job: apply it to the cache (a job of a previous
@@ -255,6 +278,26 @@ where
 /// publish it, then complete its sequence token if it was published or fail
 /// it if not.
 pub async fn process<C, P>(ctx: &WorkerContext<C, P>, conn: &mut C, job: Job)
+where
+    C: ConnectionLike + Send,
+    P: Publisher,
+{
+    let applied = apply(ctx, conn, job).await;
+    publish_applied(ctx, applied).await;
+}
+
+/// A job whose cache update is done, to publish.
+struct Applied {
+    shard: u32,
+    token: Option<SeqToken>,
+    message_id: Option<String>,
+    json: String,
+    old: Option<Value>,
+}
+
+/// Apply a job to the cache (a job of a previous session only if
+/// [`only_removes`] allows it) and log a guild join or leave.
+async fn apply<C, P>(ctx: &WorkerContext<C, P>, conn: &mut C, job: Job) -> Applied
 where
     C: ConnectionLike + Send,
     P: Publisher,
@@ -288,8 +331,31 @@ where
         Some(session) => format!("{shard}:{session}:{seq}"),
         None => format!("{shard}::{seq}"),
     });
-    let published = publish(ctx, shard, message_id, &json, outcome.and_then(|o| o.old)).await;
+    Applied {
+        shard,
+        token,
+        message_id,
+        json,
+        old: outcome.and_then(|o| o.old),
+    }
+}
 
+/// Publish an applied job, then complete its sequence token if it was
+/// published or fail it if not.
+async fn publish_applied<C, P>(ctx: &WorkerContext<C, P>, applied: Applied)
+where
+    P: Publisher,
+{
+    let Applied {
+        shard,
+        token,
+        message_id,
+        json,
+        old,
+    } = applied;
+    let published = publish(ctx, shard, message_id, &json, old).await;
+
+    let handle = ctx.registry.get(shard);
     if let (Some(token), Some(handle)) = (token, handle) {
         if published {
             handle.complete(token);
@@ -759,6 +825,85 @@ mod tests {
             let state = ctx.breaker.state();
             assert!(state.open_until.is_none(), "{:?} closes it", event.kind());
         }
+    }
+
+    /// Answers a command only once `parties` commands wait for an answer, so
+    /// updates sent one after the other are never answered.
+    #[derive(Clone)]
+    struct Together(Arc<tokio::sync::Barrier>);
+
+    impl ConnectionLike for Together {
+        fn req_packed_command<'a>(
+            &'a mut self,
+            _cmd: &'a redis::Cmd,
+        ) -> redis::RedisFuture<'a, redis::Value> {
+            let barrier = self.0.clone();
+            Box::pin(async move {
+                barrier.wait().await;
+                Ok(redis::Value::Nil)
+            })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a redis::Pipeline,
+            _offset: usize,
+            count: usize,
+        ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+            let barrier = self.0.clone();
+            Box::pin(async move {
+                barrier.wait().await;
+                Ok(vec![redis::Value::Nil; count])
+            })
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    /// The cache updates of a run are sent at the same time: each of these
+    /// three deletes (one transaction each) is answered only once all three
+    /// wait for an answer. One after the other, the first would time out and
+    /// open the breaker.
+    #[tokio::test]
+    async fn the_cache_updates_of_a_run_are_sent_together() {
+        let ctx = WorkerContext {
+            redis: Together(Arc::new(tokio::sync::Barrier::new(3))),
+            publisher: Arc::new(Discard),
+            registry: Arc::new(Registry::new(std::iter::empty())),
+            state: StateConfig {
+                enabled: true,
+                message: true,
+                ..StateConfig::default()
+            },
+            bot_id: Id::new(1),
+            cache_timeout: Duration::from_secs(2),
+            discord: DiscordLog::disabled(),
+            breaker: Breaker::default(),
+            cache_errors: Throttle::default(),
+            publish_errors: Throttle::default(),
+        };
+        let jobs = (1..=3)
+            .map(|id| Job {
+                shard: 0,
+                seq: Some(id),
+                token: None,
+                session: None,
+                json: format!(r#"{{"op":0,"t":"MESSAGE_DELETE","s":{id},"d":{{}}}}"#),
+                event: Some(Event::MessageDelete(MessageDelete {
+                    channel_id: Id::new(1),
+                    guild_id: None,
+                    id: Id::new(id),
+                })),
+            })
+            .collect();
+
+        process_run(&ctx, jobs).await;
+        assert!(
+            ctx.breaker.state().open_until.is_none(),
+            "no update timed out"
+        );
     }
 
     #[test]

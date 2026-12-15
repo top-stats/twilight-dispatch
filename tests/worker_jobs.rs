@@ -20,6 +20,7 @@ use twilight_dispatch::{
     config::StateConfig,
     discord_log::DiscordLog,
     gateway::{
+        payload::Route,
         registry::{Registry, ShardHandle},
         runner::parse_event,
         worker::{self, Breaker, Job, Publisher, WorkerContext},
@@ -310,12 +311,11 @@ async fn a_recent_join_known_only_from_an_unavailable_stub_is_logged() {
     assert_eq!(joins() - before, 2, "after an unavailable GUILD_CREATE");
 }
 
-/// `spawn` starts at least one worker even for a count of 0 (the runner
-/// indexes into the queues it returns), and a worker publishes what is still
-/// queued and stops once every sender is dropped. The cache is off, so Redis
-/// is never used.
+/// `spawn` starts at least one worker even for a count of 0, and a worker
+/// publishes what is still queued and stops once the queues are closed. The
+/// cache is off, so Redis is never used.
 #[tokio::test]
-async fn spawning_no_workers_still_starts_one_that_drains_its_queue() {
+async fn spawning_no_workers_still_starts_one_that_drains_the_queues() {
     let recorder = Arc::new(Recorder::default());
     let ctx = Arc::new(context(
         NoRedis,
@@ -325,7 +325,7 @@ async fn spawning_no_workers_still_starts_one_that_drains_its_queue() {
         DiscordLog::disabled(),
     ));
     let (queues, workers) = worker::spawn(0, ctx);
-    assert_eq!((queues.len(), workers.len()), (1, 1));
+    assert_eq!(workers.len(), 1);
 
     let queued = Job {
         shard: 0,
@@ -335,8 +335,8 @@ async fn spawning_no_workers_still_starts_one_that_drains_its_queue() {
         json: r#"{"op":0,"t":"A","s":2,"d":{}}"#.to_owned(),
         event: None,
     };
-    queues[0].send(queued).await.unwrap();
-    drop(queues);
+    queues.push(Route::Unrouted, queued);
+    queues.close();
     for worker in workers {
         tokio::time::timeout(Duration::from_secs(30), worker)
             .await

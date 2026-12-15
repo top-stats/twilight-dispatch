@@ -1,22 +1,23 @@
 #![recursion_limit = "256"]
 
 //! The shard runner (`gateway::runner::run`) against the fake Discord gateway
-//! of `tests/support/fake_discord.rs`, with the real ordered workers, a
-//! recording publisher whose gate can be shut (so the worker queues fill up)
-//! and a real Redis (set TEST_REDIS_URL).
+//! of `tests/support/fake_discord.rs`, with the real workers, a recording
+//! publisher whose gate can be shut (so the event queues fill up) and a real
+//! Redis (set TEST_REDIS_URL).
 //!
 //! Pinned here:
-//! - backpressure: below `max_held_bytes` a full worker queue holds the
-//!   shard's events in order while it keeps reading, with no reconnect;
-//!   past it (0 here unless a test says otherwise) the shard is closed
-//!   resumably (4000), the runner waits for room and the shard RESUMEs once
-//!   from the last sequence it received; every dispatch is published exactly
-//!   once, in order;
+//! - isolation: a guild whose events are processed slowly delays no other
+//!   guild's, however many of them are queued;
+//! - backpressure: up to `max_queued_bytes` the shard keeps reading, with no
+//!   reconnect; past it (`LIMIT` here unless a test says otherwise) the shard
+//!   is closed resumably (4000), the runner waits until half of that is left
+//!   and the shard RESUMEs once from the last sequence it received; every
+//!   dispatch is published exactly once, in order;
 //! - the registry snapshot (`refresh()`): session, resume URL, status, close
 //!   code, fatal flag and the resume point after READY;
 //! - shutdown: a resumable close that still dispatches what arrives while
 //!   closing (also past a message twilight rejects) and is not reported as a
-//!   fatal close, all within one close timeout (the gateway's answer, held
+//!   fatal close, all within one close timeout (the gateway's answer, queued
 //!   events and READY's cache update) from when the shutdown came, also in a
 //!   backpressure pause or during READY's cache update; no new connection
 //!   when the shard is already disconnected and no RESUME when the connection
@@ -63,9 +64,10 @@ use twilight_dispatch::{
     constants::{CONNECT_COLOR, DISCONNECT_COLOR, READY_COLOR, RESUME_COLOR},
     discord_log::DiscordLog,
     gateway::{
+        event_queue::EventQueues,
         registry::{Registry, ShardHandle, ShardSnapshot},
         runner::{self, RunnerContext, CLOSE_TIMEOUT, FATAL_CLOSE_CODES},
-        worker::{self, Breaker, Publisher, WorkerContext, QUEUE},
+        worker::{self, Breaker, Publisher, WorkerContext},
     },
     metrics::{GATEWAY_EVENTS, GATEWAY_PARSE_ERRORS, SHARD_EVENTS},
     models::{ApiResult, SessionInfo},
@@ -87,9 +89,11 @@ const READY_DB: u8 = 3;
 /// A day: no heartbeat is due during a test, so the gateway only sees the
 /// frames a test expects.
 const QUIET: u64 = 86_400_000;
-/// One worker queue holds `QUEUE` jobs. With the only worker held at the gate
-/// on READY, sequences 2..=QUEUE + 1 fill it and this one does not fit.
-const FULL: u64 = QUEUE as u64 + 2;
+/// How many bytes of payloads a shard may have queued here.
+const LIMIT: usize = 256 * 1024;
+/// With the gate shut, `send_past_limit` sends small events up to here and one
+/// that exceeds `LIMIT` on its own with this sequence.
+const FULL: u64 = 20;
 const LOG_CHANNEL: u64 = 4242;
 const WAIT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(5);
@@ -220,9 +224,8 @@ struct Opts {
     /// A saved session to resume, as `app::start` restores it.
     restore: Option<SessionInfo>,
     discord: DiscordLog,
-    /// `RunnerContext::max_held_bytes`: 0 stops reading at the first held
-    /// event, which the backpressure tests below pin.
-    max_held_bytes: usize,
+    /// `RunnerContext::max_queued_bytes`.
+    max_queued_bytes: usize,
 }
 
 impl Default for Opts {
@@ -234,7 +237,7 @@ impl Default for Opts {
             delay: None,
             restore: None,
             discord: DiscordLog::disabled(),
-            max_held_bytes: 0,
+            max_queued_bytes: LIMIT,
         }
     }
 }
@@ -245,6 +248,7 @@ struct Running {
     recorder: Arc<Recorder>,
     shutdown: watch::Sender<bool>,
     runner: Option<JoinHandle<()>>,
+    queues: Arc<EventQueues>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -305,15 +309,14 @@ where
         publish_errors: Throttle::default(),
     });
     let (queues, workers) = worker::spawn(opts.workers, worker_ctx);
-    // Only the runner holds the queues: once it returns the workers drain and stop.
     let runner_ctx = Arc::new(RunnerContext {
         state: opts.state,
-        workers: queues,
+        queues: queues.clone(),
         redis: runner_redis,
         discord: opts.discord,
         bot_id: common::bot_id(),
         cache_timeout: Duration::from_secs(5),
-        max_held_bytes: opts.max_held_bytes,
+        max_queued_bytes: opts.max_queued_bytes,
         members: MemberConfig::default(),
     });
     let (shutdown, shutdown_rx) = watch::channel(false);
@@ -324,6 +327,7 @@ where
         recorder,
         shutdown,
         runner: Some(runner),
+        queues,
         workers,
     }
 }
@@ -379,17 +383,19 @@ impl Running {
         self.runner.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Wait for `run()` to return, then for the workers to drain.
+    /// Wait for `run()` to return, then for the workers to drain the queues, as
+    /// `app` does.
     async fn join(&mut self, within: Duration) {
         let runner = self.runner.take().expect("joined once");
         tokio::time::timeout(within, runner)
             .await
             .unwrap_or_else(|_| panic!("shard {}: run() still running after {within:?}", self.id))
             .expect("run() panicked");
+        self.queues.close();
         for worker in std::mem::take(&mut self.workers) {
             tokio::time::timeout(WAIT, worker)
                 .await
-                .expect("workers drain once the runner is gone")
+                .expect("workers drain once the queues are closed")
                 .expect("worker panicked");
         }
     }
@@ -424,6 +430,14 @@ async fn send_typing(conn: &GatewayConnection, seqs: RangeInclusive<u64>) {
     for seq in seqs {
         conn.dispatch("TYPING_START", seq, &typing(seq)).await;
     }
+}
+
+/// Sequences 2..=FULL, the last of which takes the shard past `LIMIT`.
+async fn send_past_limit(conn: &GatewayConnection) {
+    send_typing(conn, 2..=FULL - 1).await;
+    let mut d = typing(FULL);
+    d["padding"] = json!("x".repeat(LIMIT));
+    conn.dispatch("TYPING_START", FULL, &d).await;
 }
 
 /// `gateway_events{type, shard}`: dispatches the runner received.
@@ -516,6 +530,13 @@ fn assert_ids(published: &[Published], expected: &[String]) {
         expected.len(),
         first.map(|i| (got[i], &expected[i]))
     );
+}
+
+/// `published` by message id. Only events of one guild are published in the
+/// order they arrived, so tests that send events of several sort them first.
+fn by_id(mut published: Vec<Published>) -> Vec<Published> {
+    published.sort_by(|a, b| a.id.cmp(&b.id));
+    published
 }
 
 /// A Discord log that posts to `LOG_CHANNEL` of the fake API.
@@ -712,11 +733,60 @@ async fn relay(
 // ---------------------------------------------------------------------------
 // Backpressure
 
-/// Below `max_held_bytes` a full queue does not close the shard: it keeps
-/// reading, holds the events in order and queues them as room frees up, so
-/// nothing is lost, published twice or resumed.
+/// A guild that is processed slowly delays its own events only: those of
+/// another guild that arrived after a thousand of them are published at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_queue_holds_events_without_closing_the_shard() {
+async fn a_slow_guild_does_not_hold_up_the_others() {
+    let _metrics = METRICS.read().await;
+    let Some(redis) = common::redis(IDLE_DB).await else {
+        return;
+    };
+    let fake = FakeDiscord::start().await;
+    let shard = 39;
+    let slow = Duration::from_secs(2);
+    let opts = Opts {
+        workers: 2,
+        // The first event of the slow guild; those behind it wait for it.
+        delay: Some(Box::new(
+            move |seq| {
+                if seq == 2 {
+                    slow
+                } else {
+                    Duration::ZERO
+                }
+            },
+        )),
+        max_queued_bytes: usize::MAX,
+        ..Opts::default()
+    };
+    let mut running = start(&fake.gateway.url(), shard, redis, opts);
+    let conn = identified(&fake, shard, "A", QUIET).await;
+
+    // More than a queue of the earlier, shared worker queues took.
+    let last = 1500;
+    send_typing(&conn, 2..=last).await;
+    for seq in last + 1..=last + 10 {
+        let mut d = typing(seq);
+        d["guild_id"] = json!("8");
+        conn.dispatch("TYPING_START", seq, &d).await;
+    }
+
+    let published = running.recorder.wait_published(11).await;
+    let first: Vec<u64> = published.iter().take(11).map(Published::seq).collect();
+    let expected: Vec<u64> = [1].into_iter().chain(last + 1..=last + 10).collect();
+    assert_eq!(first, expected, "published before the slow guild's events");
+
+    let published = running.recorder.wait_published(last as usize + 10).await;
+    let rest: Vec<u64> = published.iter().skip(11).map(Published::seq).collect();
+    assert_eq!(rest, (2..=last).collect::<Vec<_>>());
+    assert_eq!(fake.gateway.connections(), 1, "no reconnect");
+    running.stop().await;
+}
+
+/// Up to `max_queued_bytes` the shard keeps reading, however many events
+/// wait: nothing is lost, published twice or resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_queue_does_not_close_the_shard() {
     let _metrics = METRICS.read().await;
     let Some(redis) = common::redis(IDLE_DB).await else {
         return;
@@ -726,17 +796,17 @@ async fn a_full_queue_holds_events_without_closing_the_shard() {
     let base = received(shard, "TYPING_START");
     let opts = Opts {
         open: false,
-        max_held_bytes: usize::MAX,
+        max_queued_bytes: usize::MAX,
         ..Opts::default()
     };
     let mut running = start(&fake.gateway.url(), shard, redis, opts);
 
     let mut conn = identified(&fake, shard, "A", QUIET).await;
     running.recorder.wait_entered(1).await;
-    let last = FULL + 10;
+    let last = 3000;
     send_typing(&conn, 2..=last).await;
 
-    // Every event is read while the queue is full, and the shard stays
+    // Every event is read while none is published, and the shard stays
     // connected.
     eventually("the shard to read every event", || {
         (received(shard, "TYPING_START") - base == last - 1).then_some(())
@@ -762,7 +832,7 @@ async fn a_full_queue_holds_events_without_closing_the_shard() {
 /// workers are stuck, and costs exactly one RESUME from the last received
 /// sequence; nothing is lost or published twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_queue_pauses_the_shard_and_resumes_it_once() {
+async fn too_many_queued_bytes_pause_the_shard_and_resume_it_once() {
     let _metrics = METRICS.read().await;
     let Some(redis) = common::redis(IDLE_DB).await else {
         return;
@@ -778,7 +848,7 @@ async fn a_full_queue_pauses_the_shard_and_resumes_it_once() {
 
     let mut conn = identified(&fake, shard, "A", QUIET).await;
     running.recorder.wait_entered(1).await;
-    send_typing(&conn, 2..=FULL).await;
+    send_past_limit(&conn).await;
 
     assert_eq!(conn.expect_close().await, Some(4000), "closed resumably");
     let paused = running
@@ -793,14 +863,14 @@ async fn a_full_queue_pauses_the_shard_and_resumes_it_once() {
             .try_accept(Duration::from_millis(1500))
             .await
             .is_none(),
-        "reconnected while the workers were still full"
+        "reconnected while the workers were still behind"
     );
     assert_eq!(running.recorder.count(), 0);
     assert_eq!(received(shard, "TYPING_START") - base, FULL - 1);
 
     running.recorder.open();
-    // The held events are queued; until the next message the runner reports
-    // that it waits for the old connection (for /healthcheck).
+    // The workers caught up; until the next message the runner reports that
+    // it waits for the old connection (for /healthcheck).
     running
         .wait_snapshot("the wait for the old connection", |s| {
             s.close_wait_since.is_some()
@@ -888,11 +958,11 @@ async fn slow_workers_do_not_hold_up_heartbeats() {
     assert_eq!(conn.expect_close().await, Some(4000));
 }
 
-/// A queue that fills up after the shard already closed (here: on RECONNECT)
-/// must not queue another close: it would close the next connection right
-/// after it opened.
+/// A shard that goes past its limit after it already closed (here: on
+/// RECONNECT) must not queue another close: it would close the next
+/// connection right after it opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_queue_after_the_shard_closed_does_not_close_the_next_connection() {
+async fn a_pause_after_the_shard_closed_does_not_close_the_next_connection() {
     let _metrics = METRICS.read().await;
     let Some(redis) = common::redis(IDLE_DB).await else {
         return;
@@ -909,19 +979,14 @@ async fn a_full_queue_after_the_shard_closed_does_not_close_the_next_connection(
 
     let mut conn = identified(&fake, shard, "A", QUIET).await;
     running.recorder.wait_entered(1).await;
-    // Exactly fills the queue.
-    send_typing(&conn, 2..=FULL - 1).await;
-    eventually("the queue to be full", || {
-        (received(shard, "TYPING_START") - base == FULL - 2).then_some(())
-    })
-    .await;
     relay.hold(true);
     conn.reconnect().await;
     relay.wait_held().await;
     // In flight when the shard closed: FULL is received while the shard is
-    // disconnected and does not fit.
-    send_typing(&conn, FULL..=FULL + 4).await;
-    eventually("the event that does not fit", || {
+    // disconnected and takes it past the limit.
+    send_past_limit(&conn).await;
+    send_typing(&conn, FULL + 1..=FULL + 4).await;
+    eventually("the event past the limit", || {
         (received(shard, "TYPING_START") - base == FULL - 1).then_some(())
     })
     .await;
@@ -962,7 +1027,7 @@ async fn a_pause_whose_close_is_never_answered_does_not_stay_connected() {
     let mut first = identified(&fake, shard, "A", QUIET).await;
     running.recorder.wait_entered(1).await;
     relay.hold(true);
-    send_typing(&first, 2..=FULL).await;
+    send_past_limit(&first).await;
     relay.wait_held().await;
     relay.cut();
     first.expect_gone().await;
@@ -975,7 +1040,7 @@ async fn a_pause_whose_close_is_never_answered_does_not_stay_connected() {
             .try_accept(Duration::from_millis(1500))
             .await
             .is_none(),
-        "reconnected while the workers were still full"
+        "reconnected while the workers were still behind"
     );
     assert_eq!(running.recorder.count(), 0);
 
@@ -989,12 +1054,11 @@ async fn a_pause_whose_close_is_never_answered_does_not_stay_connected() {
     running.stop().await;
 }
 
-/// A shutdown while the runner waits for the workers keeps every held event
-/// (the wait it cuts short drops none): `run()` returns once they are queued,
-/// opens no new connection and keeps the session at the last received
-/// sequence.
+/// A shutdown while the runner waits for the workers gives them time for what
+/// is queued: `run()` returns once it is published, opens no new connection
+/// and keeps the session at the last received sequence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_during_a_pause_waits_for_the_held_events() {
+async fn shutdown_during_a_pause_waits_for_the_queued_events() {
     let _metrics = METRICS.read().await;
     let Some(redis) = common::redis(IDLE_DB).await else {
         return;
@@ -1009,7 +1073,7 @@ async fn shutdown_during_a_pause_waits_for_the_held_events() {
 
     let mut conn = identified(&fake, shard, "A", QUIET).await;
     running.recorder.wait_entered(1).await;
-    send_typing(&conn, 2..=FULL).await;
+    send_past_limit(&conn).await;
     assert_eq!(conn.expect_close().await, Some(4000));
     running
         .wait_snapshot("the pause", |s| s.status == "Disconnected")
@@ -1017,7 +1081,7 @@ async fn shutdown_during_a_pause_waits_for_the_held_events() {
 
     running.shutdown.send_replace(true);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!running.finished(), "returned with events still held");
+    assert!(!running.finished(), "returned with events still queued");
     running.recorder.open();
     running.join(Duration::from_secs(3)).await;
 
@@ -1030,9 +1094,9 @@ async fn shutdown_during_a_pause_waits_for_the_held_events() {
     );
 }
 
-/// As above with workers that stay stuck: the held events get the close
-/// timeout, not until `app` aborts the runner. What was not queued is
-/// replayed on resume; nothing is published twice.
+/// As above with workers that stay stuck: the queued events get the close
+/// timeout, not until `app` aborts the runner. Until they are published, the
+/// resume point stays before them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_during_a_pause_waits_for_stuck_workers_once() {
     let _metrics = METRICS.read().await;
@@ -1049,7 +1113,7 @@ async fn shutdown_during_a_pause_waits_for_stuck_workers_once() {
 
     let mut conn = identified(&fake, shard, "A", QUIET).await;
     running.recorder.wait_entered(1).await;
-    send_typing(&conn, 2..=FULL).await;
+    send_past_limit(&conn).await;
     assert_eq!(conn.expect_close().await, Some(4000));
     running
         .wait_snapshot("the pause", |s| s.status == "Disconnected")
@@ -1065,18 +1129,18 @@ async fn shutdown_during_a_pause_waits_for_stuck_workers_once() {
         "shutdown took {took:?}"
     );
     assert!(!running.snapshot().active);
+    assert_eq!(
+        running.handle.session_info(),
+        Some(session("A", 1, &fake.gateway.resume_url()))
+    );
 
     running.recorder.open();
     running.join(WAIT).await;
-    // READY waited at the gate and 2..=FULL - 1 in the queue; FULL was held.
-    assert_ids(
-        &running.recorder.published(),
-        &running.ids("A", 1..=FULL - 1),
-    );
+    assert_ids(&running.recorder.published(), &running.ids("A", 1..=FULL));
     assert_eq!(fake.gateway.connections(), 1, "opened a connection");
     assert_eq!(
         running.handle.session_info(),
-        Some(session("A", FULL - 1, &fake.gateway.resume_url()))
+        Some(session("A", FULL, &fake.gateway.resume_url()))
     );
 }
 
@@ -1278,7 +1342,7 @@ async fn events_the_cache_cannot_parse_are_still_published() {
     let future = r#"{"x": [1, 2.50],  "y":null}"#;
     conn.dispatch_raw("SOME_FUTURE_EVENT", 4, future).await;
 
-    let published = running.recorder.wait_published(4).await;
+    let published = by_id(running.recorder.wait_published(4).await);
     assert_ids(&published, &running.ids("A", 1..=4));
     let keys: Vec<&str> = published.iter().map(|p| p.key.as_str()).collect();
     assert_eq!(
@@ -1373,7 +1437,7 @@ async fn queued_events_of_a_previous_session_do_not_undo_ready() {
     );
 
     running.recorder.open();
-    let published = running.recorder.wait_published(4).await;
+    let published = by_id(running.recorder.wait_published(4).await);
     let mut expected = running.ids("A", 1..=2);
     expected.extend(running.ids("B", 1..=2));
     assert_ids(&published, &expected);
@@ -1606,10 +1670,10 @@ async fn shutdown_while_disconnected_opens_no_connection() {
 }
 
 /// One deadline for the whole shutdown: a gateway that never answers the
-/// close and workers that never take what arrived meanwhile cost the close
-/// timeout once, not once each. What was not queued is replayed on resume.
+/// close and workers that never publish what arrived meanwhile cost the close
+/// timeout once, not once each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_waits_once_for_the_gateway_and_the_held_events() {
+async fn shutdown_waits_once_for_the_gateway_and_the_queued_events() {
     let _metrics = METRICS.read().await;
     let Some(redis) = common::redis(IDLE_DB).await else {
         return;
@@ -1629,8 +1693,7 @@ async fn shutdown_waits_once_for_the_gateway_and_the_held_events() {
     let stopping = Instant::now();
     running.shutdown.send_replace(true);
     relay.wait_held().await;
-    // READY waits at the gate, 2..=FULL - 1 fill the queue and FULL is held.
-    send_typing(&conn, 2..=FULL).await;
+    send_past_limit(&conn).await;
     eventually("every event received", || {
         (received(shard, "TYPING_START") == FULL - 1).then_some(())
     })
@@ -1645,13 +1708,10 @@ async fn shutdown_waits_once_for_the_gateway_and_the_held_events() {
 
     running.recorder.open();
     running.join(WAIT).await;
-    assert_ids(
-        &running.recorder.published(),
-        &running.ids("A", 1..=FULL - 1),
-    );
+    assert_ids(&running.recorder.published(), &running.ids("A", 1..=FULL));
     assert_eq!(
         running.handle.session_info(),
-        Some(session("A", FULL - 1, &fake.gateway.resume_url()))
+        Some(session("A", FULL, &fake.gateway.resume_url()))
     );
 }
 

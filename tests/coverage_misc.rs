@@ -1525,6 +1525,7 @@ async fn the_metrics_job_reports_shards_cache_and_health() {
         conn.clone(),
         registry,
         amqp.clone(),
+        Arc::default(),
         Duration::from_secs(180),
     ));
     wait_until("state counts", || metrics::STATE_GUILDS.get() == 1).await;
@@ -1645,6 +1646,7 @@ async fn the_metrics_job_keeps_reporting_health_while_redis_fails() {
         conn.clone(),
         Arc::new(Registry::new([stuck])),
         amqp.clone(),
+        Arc::default(),
         Duration::from_secs(180),
     ));
     wait_until("a run", || metrics::GATEWAY_SHARDS.get() == 1).await;

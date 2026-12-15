@@ -86,7 +86,7 @@ pub struct Config {
     /// Port of the metrics and health server (`PROMETHEUS_PORT`, default
     /// [`DEFAULT_PROMETHEUS_PORT`]).
     pub prometheus_port: u16,
-    /// Number of ordered workers that cache and publish events (`WORKERS`, 1
+    /// Number of workers that cache and publish events (`WORKERS`, 1
     /// to 1024, default 32).
     pub workers: usize,
     /// Time limit for one cache update before the event is published without
