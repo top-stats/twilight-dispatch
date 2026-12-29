@@ -44,7 +44,7 @@ use twilight_dispatch::{
     gateway::{
         payload::Route,
         registry::{Registry, ShardHandle},
-        runner::{is_fatal_close, parse_event, prepare, Prepared},
+        runner::{is_fatal_close, parse_event, prepare, wants_typed, Prepared},
         worker::{self, Breaker, Job, Publisher, WorkerContext},
     },
     models::ApiResult,
@@ -837,8 +837,12 @@ fn cache_states() -> Vec<(String, StateConfig)> {
     states().into_iter().filter(|(_, s)| s.enabled).collect()
 }
 
-/// The typed event the shard runner hands to the workers.
+/// The typed event the workers apply: the one the shard runner hands them,
+/// or for a member chunk the one they parse themselves.
 fn runner_event(fixture: &Fixture, state: &StateConfig) -> Option<Event> {
+    if fixture.kind == "GUILD_MEMBERS_CHUNK" && wants_typed(fixture.kind, state) {
+        return parse_event(&fixture.raw(2)).ok()?;
+    }
     match prepare(&fixture.raw(2), state) {
         Prepared::Dispatch { event, .. } => event,
         other => panic!("{} is no dispatch: {other:?}", fixture.label),

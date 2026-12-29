@@ -78,7 +78,7 @@ expression: families
     "type": "COUNTER"
   },
   {
-    "help": "Payload bytes of the events a shard received that are not published yet",
+    "help": "Payload bytes of the events a shard received that are not published yet, member chunks compressed",
     "labels": [
       "shard"
     ],

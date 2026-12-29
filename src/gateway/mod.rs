@@ -7,6 +7,7 @@ pub mod payload;
 pub mod queue;
 pub mod registry;
 pub mod runner;
+pub mod runtime;
 pub mod seq;
 pub mod sessions;
 pub mod worker;

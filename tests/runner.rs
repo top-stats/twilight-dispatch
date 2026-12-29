@@ -86,6 +86,7 @@ const IDLE_DB: u8 = 0;
 const PARSE_DB: u8 = 1;
 const STALE_DB: u8 = 2;
 const READY_DB: u8 = 3;
+const CHUNK_DB: u8 = 4;
 /// A day: no heartbeat is due during a test, so the gateway only sees the
 /// frames a test expects.
 const QUIET: u64 = 86_400_000;
@@ -903,6 +904,160 @@ async fn too_many_queued_bytes_pause_the_shard_and_resume_it_once() {
     assert_eq!(fake.gateway.connections(), 2);
     running.stop().await;
     assert_eq!(conn.expect_close().await, Some(4000));
+}
+
+/// The members of a very large guild, which Discord sends all at once, wait
+/// for slow workers without closing the shard: it keeps heartbeating on one
+/// connection and every chunk is published as it came, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chunks_of_a_large_guild_do_not_close_the_shard() {
+    let _metrics = METRICS.read().await;
+    let Some(redis) = common::redis(IDLE_DB).await else {
+        return;
+    };
+    let fake = FakeDiscord::start().await;
+    let shard = 0;
+    let opts = Opts {
+        open: false,
+        ..Opts::default()
+    };
+    let mut running = start(&fake.gateway.url(), shard, redis, opts);
+    let mut conn = identified(&fake, shard, "A", 200).await;
+    running.recorder.wait_entered(1).await;
+
+    // Several times what the shard may have queued.
+    let count = 40;
+    let members: Vec<Value> = (1..=100).map(|id| common::member(id, &[])).collect();
+    let chunk = |index: u64| {
+        json!({"guild_id": "7", "members": members, "chunk_index": index,
+            "chunk_count": count, "not_found": [], "nonce": "0.1"})
+    };
+    assert!(chunk(0).to_string().len() * count as usize > LIMIT * 4);
+    let last = count + 1;
+    for seq in 2..=last {
+        conn.dispatch("GUILD_MEMBERS_CHUNK", seq, &chunk(seq - 2))
+            .await;
+    }
+
+    conn.wait_for("a heartbeat after the last chunk", |frame| {
+        frame.is_heartbeat() && frame.d() == Some(&json!(last))
+    })
+    .await;
+    assert!(!has_close(&conn), "{:?}", conn.frames());
+    assert_eq!(running.recorder.count(), 0, "the gate is shut");
+
+    running.recorder.open();
+    let published = running.recorder.wait_published(last as usize).await;
+    assert_ids(&published, &running.ids("A", 1..=last));
+    for (event, index) in published.iter().skip(1).zip(0..) {
+        assert_eq!(event.body["d"], chunk(index));
+    }
+    assert_eq!(fake.gateway.connections(), 1, "no reconnect");
+    running.stop().await;
+}
+
+/// A member chunk, which only the worker parses, reaches the cache; one the
+/// model rejects is counted and published anyway, `d` byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_chunks_are_cached_by_the_workers() {
+    let _metrics = METRICS.read().await;
+    let Some(mut cache) = common::redis(CHUNK_DB).await else {
+        return;
+    };
+    let fake = FakeDiscord::start().await;
+    let shard = 24;
+    let errors = parse_errors("GUILD_MEMBERS_CHUNK");
+    let opts = Opts {
+        state: common::state_all(),
+        ..Opts::default()
+    };
+    let mut running = start(&fake.gateway.url(), shard, cache.clone(), opts);
+    let conn = identified(&fake, shard, "A", QUIET).await;
+
+    let chunk = json!({"guild_id": "7", "members": [common::member(10, &[])],
+        "chunk_index": 0, "chunk_count": 2, "not_found": []});
+    conn.dispatch("GUILD_MEMBERS_CHUNK", 2, &chunk).await;
+    let broken = r#"{"guild_id":"7","members":[{"x": 1.50}]}"#;
+    conn.dispatch_raw("GUILD_MEMBERS_CHUNK", 3, broken).await;
+
+    let published = running.recorder.wait_published(3).await;
+    assert_ids(&published, &running.ids("A", 1..=3));
+    assert!(published[2].raw.contains(broken), "{}", published[2].raw);
+    let member = common::get(&mut cache, "member:7:10").await;
+    assert_eq!(member.unwrap()["user"]["id"], "10");
+    assert_eq!(parse_errors("GUILD_MEMBERS_CHUNK") - errors, 1);
+    running.stop().await;
+}
+
+/// The shard heartbeats while READY's cache update waits for Redis, and what
+/// it received meanwhile is published after READY, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_ready_does_not_hold_up_heartbeats() {
+    let _metrics = METRICS.read().await;
+    let Some(redis) = common::redis(READY_DB).await else {
+        return;
+    };
+    let fake = FakeDiscord::start().await;
+    let shard = 30;
+    let opts = Opts {
+        state: StateConfig {
+            enabled: true,
+            ..StateConfig::default()
+        },
+        ..Opts::default()
+    };
+    let mut running = start_with(&fake.gateway.url(), shard, redis, Unresponsive, opts);
+    let mut conn = identified(&fake, shard, "A", 200).await;
+    send_typing(&conn, 2..=10).await;
+
+    for _ in 0..3 {
+        conn.wait_for("a heartbeat with sequence 10", |frame| {
+            frame.is_heartbeat() && frame.d() == Some(&json!(10))
+        })
+        .await;
+    }
+    assert_eq!(running.recorder.count(), 0, "READY is not applied yet");
+
+    let published = running.recorder.wait_published(10).await;
+    assert_ids(&published, &running.ids("A", 1..=10));
+    assert_eq!(fake.gateway.connections(), 1, "no reconnect");
+    running.stop().await;
+}
+
+/// What the shard received during READY's cache update is published and part
+/// of the saved session when a shutdown finds the connection closed already:
+/// a resume does not bring it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_during_ready_keeps_what_was_received() {
+    let _metrics = METRICS.read().await;
+    let Some(redis) = common::redis(READY_DB).await else {
+        return;
+    };
+    let fake = FakeDiscord::start().await;
+    let shard = 31;
+    let opts = Opts {
+        state: StateConfig {
+            enabled: true,
+            ..StateConfig::default()
+        },
+        ..Opts::default()
+    };
+    let mut running = start_with(&fake.gateway.url(), shard, redis, Unresponsive, opts);
+    let mut conn = identified(&fake, shard, "A", 200).await;
+    send_typing(&conn, 2..=10).await;
+    conn.wait_for("a heartbeat with sequence 10", |frame| {
+        frame.is_heartbeat() && frame.d() == Some(&json!(10))
+    })
+    .await;
+    conn.close(4000, "").await;
+    conn.expect_gone().await;
+
+    running.shutdown.send_replace(true);
+    running.join(CLOSE_TIMEOUT + Duration::from_secs(2)).await;
+    let published = running.recorder.published();
+    assert_ids(&published, &running.ids("A", 1..=10));
+    let saved = running.handle.session_info().expect("a session to resume");
+    assert_eq!((saved.session_id.as_str(), saved.sequence), ("A", 10));
 }
 
 /// Workers that cannot publish do not stop the shard from reading: it keeps

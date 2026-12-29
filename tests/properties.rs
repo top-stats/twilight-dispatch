@@ -1695,6 +1695,12 @@ fn typed_kind_matches(prepared: &Prepared) -> Result<(), TestCaseError> {
 fn fixtures_parse_as_their_own_event_type() {
     for (kind, d) in fixtures() {
         let raw = common::raw(kind, 1, d);
+        // The worker that takes a chunk parses it.
+        if kind == "GUILD_MEMBERS_CHUNK" {
+            let event = runner::parse_event(&raw).unwrap().unwrap();
+            assert_eq!(event.kind().name(), Some(kind), "{raw}");
+            continue;
+        }
         match runner::prepare(&raw, &common::state_all()) {
             Prepared::Dispatch {
                 event: Some(event),
@@ -1758,6 +1764,11 @@ proptest! {
                 prop_assert_eq!(k.as_str(), kind);
                 prop_assert_eq!(seq, Some(42));
                 prop_assert!(parse_error.is_none(), "{:?} for {}", parse_error, raw);
+                // The worker that takes a chunk parses it.
+                let event = match kind {
+                    "GUILD_MEMBERS_CHUNK" => runner::parse_event(&raw).expect("parses"),
+                    _ => event,
+                };
                 let event = event.expect("typed event");
                 prop_assert_eq!(event.kind().name(), Some(kind), "{}", raw);
             }

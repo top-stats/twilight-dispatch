@@ -81,15 +81,22 @@ Configuration is read from environment variables (or `.env`); see
   updates run at the same time, then they are published in order. Any other
   event is processed on its own. A guild with 1024 events waiting is logged
   (`1024 events of guild N are waiting; they are published late`). The queues
-  have no length limit; what is limited is the payloads a shard has queued,
-  256 MiB (`runner::MAX_QUEUED_BYTES`). Past that the shard logs
+  have no length limit; what is limited is the memory the payloads a shard has
+  queued take, 256 MiB (`runner::MAX_QUEUED_BYTES`). Discord sends all the
+  members of a guild at once, faster than they are cached, so member chunks
+  wait compressed and are parsed only when their turn comes: 256 MiB is room
+  for guilds with more than a million members. Past the limit the shard logs
   `pausing the shard until the workers processed half of that`, closes its
-  connection and resumes once they did; Discord replays what it missed. So a
+  connection and resumes once they did; Discord replays what it missed, or
+  refuses to resume, which starts a new session. So a
   process may queue up to 256 MiB of payloads per shard, plus the parsed form
-  of those the cache needs: leave room for that in the container's memory
+  of those the cache needs, other than member chunks: leave room for that in the container's memory
   limit. `gateway_queued_events{shard}` and `gateway_queued_bytes{shard}` show
   what is received and not published yet, `gateway_longest_queue` how many
   events the guild that is furthest behind has waiting.
+- The shards run on threads of their own (`gateway`, at most 4), where they only
+  read, heartbeat and queue events. So however busy the workers are, and also
+  while READY is applied to the cache, heartbeats go out on time.
 - Events of one guild are cached and published in order; a consumer that reads
   the cache after receiving an event sees that event applied if its cache
   update succeeded (an update that failed or was skipped while Redis is down
@@ -160,7 +167,7 @@ Configuration is read from environment variables (or `.env`); see
   GUILD_CREATE, or in an outage) is not requested: its refresh is skipped
   and a request waiting for it is dropped, and the GUILD_CREATE that brings
   it back requests it. Requests go out only while the shard is connected,
-  has at most 1 MiB of payloads queued (`runner::MEMBER_REQUEST_BACKLOG`, so
+  has at most 1 MiB of payloads queued, chunks compressed (`runner::MEMBER_REQUEST_BACKLOG`, so
   the chunks of one guild are processed before the next guild's are asked
   for) and has one of its 120 commands per 60 s to spare, so that twilight
   sends a request at once and its 30 s count from then. The request queue

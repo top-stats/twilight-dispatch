@@ -404,7 +404,11 @@ async fn the_next_request_waits_until_the_chunks_are_processed() {
 
     running.published.gate.send_replace(false);
     let mut last = chunk(1000, 0, 1, &nonce);
-    last["padding"] = json!("x".repeat(MEMBER_REQUEST_BACKLOG));
+    // Numbers, as a chunk counts compressed.
+    let padding: Vec<u64> = (1..=MEMBER_REQUEST_BACKLOG as u64 / 4)
+        .map(|n| n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .collect();
+    last["padding"] = json!(padding);
     conn.dispatch(CHUNK, 4, &last).await;
     assert_eq!(conn.try_next_frame(SILENCE).await, None, "still queued");
 

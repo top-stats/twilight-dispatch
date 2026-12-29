@@ -13,16 +13,17 @@
 //! processed in parallel.
 
 use super::{
-    event_queue::{EventQueues, Taken},
+    event_queue::{EventQueues, Taken, Waiting},
     payload,
     registry::Registry,
+    runner::{self, MEMBERS_CHUNK},
     seq::SeqToken,
 };
 use crate::{
     cache::{self, Outcome, UpdateContext},
     config::StateConfig,
     discord_log::DiscordLog,
-    metrics::{GUILD_EVENTS, STATE_UPDATE_ERRORS},
+    metrics::{GATEWAY_PARSE_ERRORS, GUILD_EVENTS, STATE_UPDATE_ERRORS},
     models::{ApiError, ApiResult, FormattedDateTime},
     util::Throttle,
 };
@@ -259,18 +260,50 @@ where
 /// [`EventQueues::take`]): their cache updates touch different keys and run
 /// at the same time, each on its own clone of the connection; then they are
 /// published in order, as [`process`] does.
-async fn process_run<C, P>(ctx: &WorkerContext<C, P>, jobs: Vec<Job>)
+async fn process_run<C, P>(ctx: &WorkerContext<C, P>, jobs: Vec<Waiting>)
 where
     C: ConnectionLike + Clone + Send,
     P: Publisher,
 {
-    let updates = jobs.into_iter().map(|job| async move {
+    let updates = jobs.into_iter().map(|waiting| async move {
+        let job = ready_job(ctx, waiting);
         let mut conn = ctx.redis.clone();
         apply(ctx, &mut conn, job).await
     });
     for applied in join_all(updates).await {
         publish_applied(ctx, applied).await;
     }
+}
+
+/// The job of an event a worker took, with the typed event of a member chunk
+/// if the cache needs it.
+fn ready_job<C, P>(ctx: &WorkerContext<C, P>, waiting: Waiting) -> Job {
+    let (mut job, packed) = match waiting {
+        Waiting::Job(job) => return job,
+        Waiting::Chunk(job, packed) => (job, packed),
+    };
+
+    // An empty payload is logged when it is published.
+    job.json = packed.unpack().unwrap_or_default();
+    if !runner::wants_typed(MEMBERS_CHUNK, &ctx.state) {
+        return job;
+    }
+
+    match runner::parse_event(&job.json) {
+        Ok(event) => job.event = event,
+        Err(err) => {
+            GATEWAY_PARSE_ERRORS
+                .with_label_values(&[MEMBERS_CHUNK])
+                .inc();
+            if let Some(suppressed) = ctx.cache_errors.check() {
+                warn!(
+                    "[Shard {}] Could not parse {} for the cache, publishing it anyway: {} ({} similar suppressed)",
+                    job.shard, MEMBERS_CHUNK, err, suppressed
+                );
+            }
+        }
+    }
+    job
 }
 
 /// Cache and publish one job: apply it to the cache (a job of a previous
@@ -897,6 +930,7 @@ mod tests {
                     id: Id::new(id),
                 })),
             })
+            .map(Waiting::Job)
             .collect();
 
         process_run(&ctx, jobs).await;

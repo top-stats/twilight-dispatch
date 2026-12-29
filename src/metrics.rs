@@ -365,7 +365,7 @@ gauge_vec!(
 gauge_vec!(
     QUEUED_BYTES,
     "gateway_queued_bytes",
-    "Payload bytes of the events a shard received that are not published yet",
+    "Payload bytes of the events a shard received that are not published yet, member chunks compressed",
     &["shard"]
 );
 gauge!(

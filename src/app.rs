@@ -12,6 +12,7 @@ use crate::{
         queue::RedisQueue,
         registry::{Registry, ShardHandle},
         runner::{self, RunnerContext},
+        runtime::GatewayRuntime,
         sessions,
         worker::{self, Breaker, WorkerContext},
     },
@@ -133,6 +134,9 @@ struct Started {
     registry: Arc<Registry>,
     shutdown_tx: watch::Sender<bool>,
     runners: JoinSet<()>,
+    /// Where the runners run. Kept until the sessions are saved, as Redis and
+    /// REST connections may be served there too.
+    gateway: GatewayRuntime,
     queues: Arc<EventQueues>,
     workers: Vec<tokio::task::JoinHandle<()>>,
     consumer: JoinSet<()>,
@@ -225,12 +229,13 @@ async fn start(config: Config, listener: TcpListener) -> ApiResult<Started> {
         members: config.members,
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let gateway = GatewayRuntime::new(created.shards.len())?;
     let mut runners = JoinSet::new();
     for (shard, handle) in created.shards.into_iter().zip(handles) {
         // twilight-gateway's own log lines name no shard; the span does.
         let span = info_span!("shard", id = handle.id);
         let task = runner::run(shard, handle, runner_ctx.clone(), shutdown_rx.clone());
-        runners.spawn(task.instrument(span));
+        gateway.spawn(&mut runners, task.instrument(span));
     }
 
     // Messages from gateway.send share the REST client, and so its rate
@@ -249,6 +254,7 @@ async fn start(config: Config, listener: TcpListener) -> ApiResult<Started> {
         registry,
         shutdown_tx,
         runners,
+        gateway,
         queues,
         workers,
         consumer,
@@ -387,6 +393,7 @@ impl Started {
             Err(_) => warn!("Timed out saving sessions"),
         }
         self.amqp.close().await;
+        drop(self.gateway);
     }
 }
 

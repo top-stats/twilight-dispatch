@@ -2,12 +2,15 @@
 //! keeps the shard's snapshot in the registry up to date.
 //!
 //! twilight-gateway only heartbeats, identifies and reconnects while the shard
-//! is being polled, so nothing slow is awaited here: cache updates and
-//! publishing happen in the workers. Two exceptions, both cut short by a
-//! shutdown (which then has [`CLOSE_TIMEOUT`] in all):
+//! is being polled, so the runners have threads of their own (see
+//! [`super::runtime`]) and nothing slow is done here: cache updates and
+//! publishing happen in the workers, and so does parsing member chunks. Two
+//! waits, both cut short by a shutdown (which then has [`CLOSE_TIMEOUT`] in
+//! all):
 //! - READY's cache update, which must land before the guilds that follow it
 //!   so they are not mistaken for new joins; it is bounded by the smaller of
-//!   `CACHE_TIMEOUT_MS` and [`READY_TIMEOUT`];
+//!   `CACHE_TIMEOUT_MS` and [`READY_TIMEOUT`]. The shard is read on meanwhile,
+//!   so it heartbeats, and what it receives is handled afterwards;
 //! - backpressure, as a last resort: queueing an event never waits, but once
 //!   more than [`RunnerContext::max_queued_bytes`] of the shard's payloads
 //!   are queued the shard is closed resumably (so no heartbeat is owed), then
@@ -48,6 +51,7 @@ use futures_util::StreamExt;
 use redis::aio::ConnectionLike;
 use serde::{de::DeserializeSeed, Deserialize};
 use std::{
+    collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -67,18 +71,24 @@ use twilight_model::{
 };
 
 /// How many bytes of payloads a shard may have queued before it stops reading
-/// ([`RunnerContext::max_queued_bytes`] in production): 256 MiB, which is room
-/// for the members of a guild with several hundred thousand of them. Closing
-/// the connection to stop reading costs a RESUME, and resuming while Discord
-/// sends the `GUILD_CREATE`s of a new session can fail, which forces a new
-/// session and every `GUILD_CREATE` again.
+/// ([`RunnerContext::max_queued_bytes`] in production): 256 MiB. Member chunks
+/// count as they are held, compressed (see [`EventQueues::push_chunk`]), so
+/// this is room for guilds with more than a million members. Closing the
+/// connection to stop reading costs a RESUME, which Discord refuses while it
+/// sends that much: a new session then brings every `GUILD_CREATE` again, and
+/// the guild that filled the queue is requested again.
 pub const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
 
 /// A shard requests the members of its next guild only while it has at most
 /// this many bytes of payloads queued: 1 MiB. A chunk of 1000 members takes a
 /// few hundred KB, so the chunks of one guild have to be processed, not only
-/// received, before those of the next one are added.
+/// received, before those of the next one are added. They count compressed.
 pub const MEMBER_REQUEST_BACKLOG: usize = 1024 * 1024;
+
+/// The event Discord answers a member request with. The runner does not parse
+/// it for the cache, as one has up to 1000 members: the worker that takes it
+/// does.
+pub(super) const MEMBERS_CHUNK: &str = "GUILD_MEMBERS_CHUNK";
 
 /// Close codes after which Discord does not allow reconnecting.
 /// <https://discord.com/developers/docs/topics/opcodes-and-status-codes#gateway-gateway-close-event-codes>
@@ -235,6 +245,7 @@ pub enum Prepared {
         /// What orders the payload: it picks the queue.
         route: Route,
         /// The typed event, when [`wants_typed`] asks for it and it parsed.
+        /// Never that of a `GUILD_MEMBERS_CHUNK`, which a worker parses.
         event: Option<Event>,
         /// For READY: the new session.
         ready: Option<ReadySession>,
@@ -283,7 +294,7 @@ pub fn prepare(json: &str, state: &StateConfig) -> Prepared {
         Some(d) if kind == "READY" => serde_json::from_str::<ReadySession>(d.get()).ok(),
         _ => None,
     };
-    let (event, parse_error) = if wants_typed(&kind, state) {
+    let (event, parse_error) = if kind != MEMBERS_CHUNK && wants_typed(&kind, state) {
         match parse_typed(json, &envelope) {
             Ok(event) => (Some(event), None),
             Err(err) => (None, Some(err)),
@@ -300,6 +311,9 @@ pub fn prepare(json: &str, state: &StateConfig) -> Prepared {
         parse_error,
     }
 }
+
+/// What a shard yields; `None` once it is fatally closed.
+type ShardItem = Option<Result<Message, ReceiveMessageError>>;
 
 /// The state of one shard's [`run`].
 struct Runner<C, Q> {
@@ -332,6 +346,9 @@ struct Runner<C, Q> {
     /// The shard's guild member requests; `None` when members are not
     /// requested ([`MemberConfig::request`]).
     members: Option<MemberRequester>,
+    /// What the shard received during READY's cache update, in order, to be
+    /// handled after READY.
+    early: VecDeque<ShardItem>,
 }
 
 /// Run a shard until it is fatally closed or `shutdown` flips to true. On
@@ -371,6 +388,7 @@ pub async fn run<C, Q>(
         parse_errors: Throttle::default(),
         receive_errors: Throttle::default(),
         members: requests,
+        early: VecDeque::new(),
     };
     runner.seed_members().await;
     let queues = runner.ctx.queues.clone();
@@ -416,7 +434,7 @@ pub async fn run<C, Q>(
                 runner.close().await;
                 return;
             }
-            item = runner.shard.next() => {
+            item = runner.next_item() => {
                 if !runner.on_item(item).await {
                     return;
                 }
@@ -452,8 +470,28 @@ where
     C: ConnectionLike + Clone + Send + Sync + 'static,
     Q: Queue + Unpin + Send + Sync + 'static,
 {
+    /// The next item to handle: those received during READY's cache update
+    /// first. Cancel safe.
+    async fn next_item(&mut self) -> ShardItem {
+        match self.early.pop_front() {
+            Some(item) => item,
+            None => self.shard.next().await,
+        }
+    }
+
+    /// Whether the shard can be read on before what it received is handled: a
+    /// heartbeat is owed only while it is connected, and what follows the end
+    /// of a connection depends on how that is handled.
+    fn reads_ahead(&self) -> bool {
+        self.shard.state() == ShardState::Active
+            && self
+                .early
+                .back()
+                .is_none_or(|item| matches!(item, Some(Ok(Message::Text(_)))))
+    }
+
     /// Handle one stream item. Returns false once the shard is finished.
-    async fn on_item(&mut self, item: Option<Result<Message, ReceiveMessageError>>) -> bool {
+    async fn on_item(&mut self, item: ShardItem) -> bool {
         self.handle.update(|s| s.close_wait_since = None);
         match item {
             None => {
@@ -727,7 +765,11 @@ where
                     json,
                     event,
                 };
-                self.enqueue(route, job);
+                if kind == MEMBERS_CHUNK {
+                    self.enqueue_chunk(route, job).await;
+                } else {
+                    self.enqueue(route, job);
+                }
             }
         }
     }
@@ -874,33 +916,38 @@ where
 
     /// Apply READY to the cache, waiting at most the smaller of the cache
     /// timeout and [`READY_TIMEOUT`], and never past the close's deadline
-    /// once a shutdown started.
+    /// once a shutdown started. The shard is read on meanwhile, so that its
+    /// heartbeats go out ([`Runner::early`]).
     async fn ready_cache(&mut self, event: &mut Event) {
         if !self.ctx.state.enabled {
             return;
         }
+        let ctx = self.ctx.clone();
         let update_ctx = UpdateContext {
-            state: &self.ctx.state,
-            bot_id: Some(self.ctx.bot_id),
+            state: &ctx.state,
+            bot_id: Some(ctx.bot_id),
             now_ms: FormattedDateTime::now().unix_millis(),
         };
         let mut conn = self.ctx.redis.clone();
-        let limit = tokio::time::Instant::now() + self.ctx.cache_timeout.min(READY_TIMEOUT);
+        let limit = tokio::time::Instant::now() + ctx.cache_timeout.min(READY_TIMEOUT);
         let update = cache::update(&mut conn, event, &update_ctx);
         tokio::pin!(update);
+        let mut shutdown = self.shutdown.clone();
         // Neither a READY that arrives while closing nor a shutdown requested
         // while it is applied may hold up the shutdown: the update then has
         // until the close's deadline, which `close` keeps.
-        let result = if let Some(deadline) = self.close_deadline {
-            tokio::time::timeout_at(deadline.min(limit), update).await
-        } else {
+        let result = loop {
+            let until = self
+                .close_deadline
+                .map_or(limit, |deadline| deadline.min(limit));
+            let closing = self.close_deadline.is_some();
+            let reads_ahead = self.reads_ahead();
             tokio::select! {
-                result = tokio::time::timeout_at(limit, &mut update) => result,
-                () = shutdown_requested(&mut self.shutdown) => {
-                    let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
-                    self.close_deadline = Some(deadline);
-                    tokio::time::timeout_at(deadline.min(limit), update).await
+                result = tokio::time::timeout_at(until, &mut update) => break result,
+                () = shutdown_requested(&mut shutdown), if !closing => {
+                    self.close_deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
                 }
+                item = self.shard.next(), if reads_ahead => self.early.push_back(item),
             }
         };
         match result {
@@ -913,11 +960,25 @@ where
         }
     }
 
-    /// Queue a job for the workers. Once the shard has more than
-    /// [`RunnerContext::max_queued_bytes`] queued it is closed resumably, so
-    /// it stops receiving until the workers caught up.
+    /// Queue a job for the workers.
     fn enqueue(&mut self, route: Route, job: Job) {
         let backlog = self.ctx.queues.push(route, job);
+        self.pause_past_limit(backlog);
+    }
+
+    /// Queue the job of a `GUILD_MEMBERS_CHUNK` for the workers, then let the
+    /// thread look at its timers: chunks come by the hundred, and it would
+    /// handle many before it does, so heartbeats would go out late.
+    async fn enqueue_chunk(&mut self, route: Route, job: Job) {
+        let backlog = self.ctx.queues.push_chunk(route, job);
+        self.pause_past_limit(backlog);
+        tokio::task::yield_now().await;
+    }
+
+    /// Once the shard has more than [`RunnerContext::max_queued_bytes`]
+    /// queued it is closed resumably, so it stops receiving until the workers
+    /// caught up.
+    fn pause_past_limit(&mut self, backlog: Backlog) {
         if self.paused_at.is_some() || backlog.bytes <= self.ctx.max_queued_bytes {
             return;
         }
@@ -970,6 +1031,11 @@ where
         let deadline = *self
             .close_deadline
             .get_or_insert_with(|| tokio::time::Instant::now() + CLOSE_TIMEOUT);
+        // twilight's sequence is past what was received during READY's cache
+        // update, so no resume brings it again.
+        while let Some(item) = self.early.pop_front() {
+            self.on_item(item).await;
+        }
         // Fatally closed already: `run` handled the gateway's close
         // (`on_close`), but saw the shutdown before the end of the stream,
         // which is where the shard is marked fatal. That is still owed.
@@ -1353,6 +1419,7 @@ mod runner_tests {
             parse_errors: Throttle::default(),
             receive_errors: Throttle::default(),
             members: None,
+            early: VecDeque::new(),
         }
     }
 

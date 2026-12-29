@@ -2155,6 +2155,7 @@ dependencies = [
  "twilight-http",
  "twilight-model",
  "twilight-validate",
+ "zstd-safe",
 ]
 
 [[package]]
